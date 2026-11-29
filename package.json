@@ -1,6 +1,6 @@
 {
   "name": "dsh-nikoapi",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Connect NikoAPI (New API relay) keys and grouped models to DeepSeek Harness, with automatic cost-meter price linking.",
   "keywords": [
     "dsh",
