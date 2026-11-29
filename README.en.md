@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.md)
 
-![npm version](https://img.shields.io/npm/v/dsh-nikoapi) ![license](https://img.shields.io/badge/license-MIT-blue)
+![npm version](https://img.shields.io/npm/v/dsh-nikoapi) ![license](https://img.shields.io/npm/l/dsh-nikoapi)
 
 ## Foreword
 
