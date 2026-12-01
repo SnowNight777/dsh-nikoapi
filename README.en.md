@@ -82,6 +82,51 @@ Active automatically when `dsh-cost-meter` 1.9.78 or later is present; no checkb
 - When cost-meter is detected and its "billion-context assisted metering" switch is on, the plugin turns it off once (at most once per start; turning it back on later is not overridden). Reason: with that switch on, cost-meter replays skip the plugin's stored CNY quotes and fall back to official USD prices, so per-turn details no longer match.
 - Beyond that, the plugin never modifies cost-meter's price configuration, balances, or recorded ledger entries.
 
+## Image generation
+
+The plugin ships a native tool, `nikoapi_image`, so images can be generated straight from the conversation — no terminal, no extra script. The image Key is separate from the model Keys and lives only in DSH's local credential store.
+
+### First-time setup
+
+1. Open **Settings → NikoAPI → Image generation**.
+2. Enter a Key under **Image Key** and click **Save**. It can be a Key already selected under Keys and groups, or any Key in the directory; only the last four characters are echoed back.
+3. Pick a model under **Default model**. The list is the intersection of that Key's `/v1/models` and the site price table — image-capable models only — cached for 15 minutes and refreshable at any time.
+4. Set an output folder under **Default folder**, for example `D:\images`. A missing folder is created; if that fails, the call reports an error instead of quietly writing somewhere else.
+
+Once that is done, one sentence in the conversation is enough.
+
+### How to use
+
+- **Shortest** (all defaults): `Generate a cyberpunk cat and save it to D:\tmp`
+- **Different model**: `Generate a poster with seedream-4.0`
+- **Different size**: `Generate a 1536x1024 landscape`
+- **Image to image**: `Restyle the image at E:\ref.png the same way, 1536x1024`
+
+`model`, `size`, `dir` and `referenceImage` are all optional: without `model` the configured default is used, without `size` the site default applies, and without `dir` the default folder is used — a one-off folder only affects that call. Only `prompt` is required.
+
+### Parameters
+
+| Parameter | Required | Meaning |
+| --- | --- | --- |
+| `prompt` | yes | What the picture should show |
+| `model` | no | Model for this call only; the default is used otherwise |
+| `size` | no | Passed through to the site unchanged — the plugin imposes no limits; defaults to `auto` |
+| `dir` | no | Output folder for this call, overriding the default; a relative path resolves against the workspace |
+| `referenceImage` | no | Path to a reference image; switches to the edit endpoint |
+
+### Size and payload
+
+The plugin caps neither image dimensions nor download size. What can be generated, and which aspect ratios are supported, is entirely up to the site and the model; the size value is forwarded untouched.
+
+Image URLs may point at public CDN hosts that change. Before downloading, the plugin verifies that every resolved address is public, that the URL uses HTTPS on port 443, and that no redirect is followed; it then connects to the address it verified.
+
+### Price
+
+- Per-call models show NikoAPI's actual CNY price, group multiplier included.
+- Metered models show "metered" instead of an invented number.
+
+Every completed call reports the model used, the real cost of that image, and where it was written.
+
 ## Credentials and privacy
 
 - The management token and model Keys live in DSH's local credential store and are written one way; the UI never echoes them.
@@ -93,6 +138,8 @@ Active automatically when `dsh-cost-meter` 1.9.78 or later is present; no checkb
 - **"The plugin is updating; restart DSH and refresh the page"**: module generations differ after an upgrade. Restart DSH.
 - **"The service is temporarily unavailable"**: refresh the page or restart DSH, then retry.
 - **No prices**: `dsh-cost-meter` 1.9.78+ is missing, or the model is not confirmed or its route failed verification.
+- **No `nikoapi_image` tool in the conversation**: restart DSH completely and confirm the plugin row is enabled. The tool is registered when the plugin loads; a hot reload does not register it again.
+- **`image_key_missing`**: no image Key has been chosen under Image generation, or the chosen Key was deleted on the site; pick one in settings.
 
 ## Development
 
