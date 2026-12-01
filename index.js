@@ -6,7 +6,12 @@ import { calculatePrice, hasManualPrice, usablePrice } from './lib/price-calcula
 import { API_KEY_ENV, findProvidersNamespace, isLlmModel, keyRef, keyRoute, groupProtocolMap, modelCapabilities, modelProtocols, normalizeProtocols, planRoutes, registrationStatus, routeEntries } from './lib/models.js'
 import { readState, writeState, emptyState, keyMetadata, directoryKeyMetadata, keyPriceIdentity } from './lib/state.js'
 import { planBalanceBinding } from './lib/costmeter.js'
+import { createCatalogueCache, imageCatalogue, pickImageModel, quotedPerCall } from './lib/image-models.js'
+import { createImageClient, decodeImage, downloadImage, normalizeSize, saveImages } from './lib/image-client.js'
+import { createImageToolDefinition, imageToolFailureDiagnostic, installImageTool } from './lib/image-tool.js'
 import { HttpError } from './lib/http.js'
+import { readFile } from 'node:fs/promises'
+import { basename, resolve } from 'node:path'
 
 export const name = 'nikoapi'
 export const inject = ['credentials']
@@ -24,7 +29,7 @@ const safeFailure = error => {
 const SAFE_FAILURE_CODES = new Set([
   'bad_input', 'credential_invalid', 'disposed', 'key_missing', 'llm_unavailable', 'models_none',
   'model_preview_failed', 'no_credentials', 'operation_failed', 'pat_missing', 'registration_unverified',
-  'route_conflict', 'scope_missing', 'state_unavailable', 'unknown_method', 'upstream',
+  'route_conflict', 'scope_missing', 'state_unavailable', 'unknown_method', 'upstream', 'image_key_missing',
   'invalid_expression', 'unsupported_expression', 'unsupported_context', 'invalid_result', 'invalid_usage',
 ])
 const SAFE_NATIVE_CODES = new Set([
@@ -99,6 +104,78 @@ export function apply(ctx, config = {}) {
       }
     }
     throw fail('key_missing', `stored credential for Key #${id} is missing; select it again`)
+  }
+  const imageCatalogues = createCatalogueCache()
+  const imageClient = () => createImageClient({ baseUrl: origin })
+  /** Image Keys keep their own credential so rendering never joins the model routes. */
+  const imageKeyRef = keyId => `NIKOAPI_IMAGE_KEY_${Number(keyId)}`
+  const imageKeyRow = keyId => state.keyDirectory?.keys?.find(key => key.id === keyId)
+    ?? state.selectedKeys.find(key => key.id === keyId)
+  /**
+   * Resolves the configured image Key: reused when it is a selected Key, otherwise revealed once
+   * with the management token and stored under its own credential name.
+   */
+  async function requireImageKey() {
+    const keyId = Number.isSafeInteger(state.image?.keyId) && state.image.keyId > 0 ? state.image.keyId : null
+    if (!keyId) throw fail('image_key_missing', 'choose an image key in NikoAPI settings first')
+    if (!imageKeyRow(keyId)) throw fail('image_key_missing', `Key #${keyId} is not in the Key directory; refresh the Key list`)
+    const store = credentials()
+    if (!store) throw fail('no_credentials', 'credential store is unavailable')
+    const own = await store.resolve(imageKeyRef(keyId)).catch(() => null)
+    if (own?.value) return { keyId, secret: own.value }
+    if (state.selectedKeys.some(key => key.id === keyId)) return { keyId, secret: await requireKey(keyId) }
+    const secret = await niko().revealKey(await requirePat(), keyId)
+    await store.set(imageKeyRef(keyId), secret)
+    return { keyId, secret }
+  }
+  /** The Key's own /v1/models filtered by the public price table; cached for a quarter hour. */
+  async function imageCatalogueFor({ force = false } = {}) {
+    const keyId = Number.isSafeInteger(state.image?.keyId) && state.image.keyId > 0 ? state.image.keyId : null
+    if (!keyId) return { keyId: null, group: '', rows: [], at: null, model: null }
+    const cacheKey = `${origin}|${keyId}`
+    const cached = force ? null : imageCatalogues.read(cacheKey)
+    if (cached) return cached
+    const { secret } = await requireImageKey()
+    const client = imageClient()
+    const [models, pricing] = await Promise.all([client.listModels(secret), client.pricing()])
+    const keyRow = imageKeyRow(keyId)
+    const rows = imageCatalogue({ models, pricingRows: pricing.rows, groupRatio: pricing.groupRatio, keyGroup: keyRow?.group })
+    const value = { keyId, group: keyRow?.group ?? '', rows, at: new Date().toISOString(), model: pickImageModel(rows, state.image.model) }
+    return imageCatalogues.write(cacheKey, value)
+  }
+  async function describeImage() {
+    const keyId = Number.isSafeInteger(state.image?.keyId) && state.image.keyId > 0 ? state.image.keyId : null
+    const keyRow = imageKeyRow(keyId)
+    const credential = keyId ? await credentials()?.describe(imageKeyRef(keyId)).catch(() => ({ configured: false })) : null
+    const cached = keyId ? imageCatalogues.read(`${origin}|${keyId}`) : null
+    const selectedIds = new Set(state.selectedKeys.map(key => key.id))
+    const directory = state.keyDirectory?.keys ?? []
+    return {
+      keyId, keyName: keyRow?.name ?? '', keyGroup: keyRow?.group ?? '', keyConfigured: credential?.configured === true,
+      model: state.image?.model ?? '', dir: state.image?.dir ?? '', at: cached?.at ?? null,
+      models: cached?.rows ?? [],
+      keys: (directory.length ? directory : state.selectedKeys)
+        .map(key => ({ id: key.id, name: key.name, group: key.group, status: key.status, selected: selectedIds.has(key.id) })),
+    }
+  }
+  async function saveImageConfig({ keyId, model, dir }) {
+    if (keyId !== undefined) {
+      if (keyId === null) state.image.keyId = null
+      else if (!Number.isSafeInteger(keyId) || keyId <= 0) throw fail('bad_input', 'the image key id must be a positive integer')
+      else if (!imageKeyRow(keyId)) throw fail('bad_input', `Key #${keyId} is not in the Key directory; refresh the Key list`)
+      else state.image.keyId = keyId
+      imageCatalogues.clear()
+    }
+    if (model !== undefined) {
+      if (typeof model !== 'string' || model.length > 256) throw fail('bad_input', 'the default image model must be a short string')
+      state.image.model = model.trim()
+    }
+    if (dir !== undefined) {
+      if (typeof dir !== 'string' || dir.length > 1024) throw fail('bad_input', 'the output directory must be a string under 1024 characters')
+      state.image.dir = dir.trim()
+    }
+    await save()
+    return describeImage()
   }
   function section(ns) { return settings()?.describe?.({ redactSecrets: true })?.find(row => row.ns === ns) }
   function providerNamespace() { return findProvidersNamespace(ctx.get('llm')?.listConfigurableProviders?.()) }
@@ -197,7 +274,8 @@ export function apply(ctx, config = {}) {
     return { site: { origin, name: 'NikoAPI', version: state.site?.version ?? '', currency: state.site?.currency ?? '', quotaPerUnit: state.site?.quotaPerUnit ?? 500_000 },
       connection: { managementToken: { configured: pat?.configured === true, writable: pat?.writable !== false }, keys, primaryKeyId: keys[0]?.id ?? null },
       keyDirectory: { ...state.keyDirectory, selectedKeys: state.selectedKeys },
-      confirmed: state.confirmed, cost: costDescription(), lastSyncedAt: state.lastSyncedAt, modelRegistration: describeRegistration() }
+      confirmed: state.confirmed, cost: costDescription(), lastSyncedAt: state.lastSyncedAt, modelRegistration: describeRegistration(),
+      image: await describeImage() }
   }
   function removeSlot(id) {
     const slot = slots.get(id)
@@ -393,6 +471,8 @@ export function apply(ctx, config = {}) {
       if (state.registration.routes.length) await writeRoutes([])
       const previous = state.selectedKeys
       state.selectedKeys = []; state.confirmed = []; state.priceSnapshots = []; state.legacyKeyId = null
+      state.image = { ...state.image, keyId: null }
+      imageCatalogues.clear()
       bump()
       for (const key of previous) await store?.unset(keyRef(key.id))
       await store?.unset(API_KEY_ENV)
@@ -424,7 +504,7 @@ export function apply(ctx, config = {}) {
     state.selectedKeys = selected
     state.confirmed = state.confirmed.filter(row => selected.some(key => key.id === row.keyId))
     state.legacyKeyId = null
-    bump(); prunePrices()
+    bump(); prunePrices(); imageCatalogues.clear()
     if (state.registration.routes.length || state.confirmed.length) await writeRoutes(entriesFor())
     await save()
     for (const key of previous) if (!selected.some(next => next.id === key.id)) {
@@ -614,6 +694,7 @@ export function apply(ctx, config = {}) {
     clearCalculators()
     await writeRoutes([])
     const store = credentials()
+    if (Number.isSafeInteger(state.image?.keyId) && state.image.keyId > 0) await store.unset(imageKeyRef(state.image.keyId))
     for (const key of state.selectedKeys) await store.unset(keyRef(key.id))
     await store.unset(API_KEY_ENV); await store.unset(PAT_REF)
     state = emptyState(); bump()
@@ -658,7 +739,8 @@ export function apply(ctx, config = {}) {
       if (!disposed && syncRequested) scheduleCostSync()
     })
   }
-  const operations = { describe, connect, disconnect, listKeys, selectKeys, setGroup, previewModels, confirmModels, registerModels, unregisterModels, saveCostBinding, refresh }
+  const operations = { describe, connect, disconnect, listKeys, selectKeys, setGroup, previewModels, confirmModels, registerModels, unregisterModels, saveCostBinding, refresh,
+    imageConfig: describeImage, imageSave: saveImageConfig, imageModels: imageCatalogueFor }
   function dispatch(method, params) {
     if (typeof method !== 'string' || !Object.hasOwn(operations, method)) return Promise.reject(fail('unknown_method', 'unknown NikoAPI operation'))
     if (params !== undefined && (params === null || typeof params !== 'object' || Array.isArray(params))) return Promise.reject(fail('bad_input', 'operation parameters must be an object'))
@@ -670,6 +752,48 @@ export function apply(ctx, config = {}) {
     })
     return enqueue(() => operations[method](params ?? {}))
   }
+  const executeImageTool = async (args, exec) => {
+    const prompt = typeof args?.prompt === 'string' ? args.prompt.trim() : ''
+    if (!prompt) throw new Error('a prompt is required')
+    if (exec?.signal?.aborted) throw new Error('the image request was cancelled')
+    const { secret } = await requireImageKey()
+    const catalogue = await imageCatalogueFor()
+    const model = pickImageModel(catalogue.rows, typeof args?.model === 'string' && args.model.trim() ? args.model.trim() : state.image.model)
+    if (!model) throw new Error('this image key exposes no image model; refresh the image model list in settings')
+    const size = normalizeSize(args?.size)
+    const dir = typeof args?.dir === 'string' && args.dir.trim() ? args.dir.trim() : state.image.dir
+    if (!dir) throw new Error('no output directory: set a default in NikoAPI settings, or pass dir')
+    const client = imageClient()
+    let images
+    if (typeof args?.referenceImage === 'string' && args.referenceImage.trim()) {
+      const path = resolve(args.referenceImage.trim())
+      let buffer
+      try { buffer = await readFile(path) } catch { throw new Error(`the reference image could not be read: ${path}`) }
+      images = await client.edit({ key: secret, model, prompt, size, image: buffer, filename: basename(path) })
+    } else images = await client.generate({ key: secret, model, prompt, size })
+    const buffers = []
+    for (const image of images) {
+      if (exec?.signal?.aborted) throw new Error('the image request was cancelled')
+      buffers.push(image.base64 ? decodeImage(image) : await downloadImage(image.url, { origin }))
+    }
+    const files = await saveImages(buffers, { dir, baseDir: exec?.cwd ?? process.cwd() })
+    const price = quotedPerCall(catalogue.rows, model)
+    return { content: [{ type: 'text', text: JSON.stringify({ model, price: price === null ? '按量' : `¥${price}`, files }) }] }
+  }
+  ctx.inject(['tools'], scoped => {
+    scoped.effect(() => {
+      if (disposed) return
+      const installation = installImageTool({
+        loadDefineTool: async () => (await import('@deepseek-ai/dsh-tools')).defineTool,
+        createDefinition: defineTool => createImageToolDefinition(defineTool, executeImageTool),
+        register: definition => scoped.tools.register(definition),
+        isActive: () => !disposed,
+        onFailure: (stage, error) => ctx.logger?.warn?.(imageToolFailureDiagnostic(stage, error)),
+        onRegistered: () => ctx.logger?.info?.('nikoapi: the image tool is registered'),
+      })
+      return () => installation.dispose()
+    }, 'nikoapi: image tool')
+  })
   ctx.inject(['webServer'], web => {
     web.effect(() => web.webServer.register({ kind: 'prefix', path: '/nikoapi/api', handler: async (req, res) => {
       if (!isTrustedRequest(req, ctx.get('webStartup')?.trustedHosts ?? [])) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })

@@ -13,6 +13,7 @@ import { readState, writeState, mergeState, emptyState } from '../lib/state.js'
 import { buildProviderRoute, findProvidersNamespace, groupProtocolMap, isGptModel, modelCapabilities, modelProtocols, planRoutes, registrationStatus, routeEntries, keyRef, keyRoute } from '../lib/models.js'
 import { isTrustedRequest, failureDiagnosticFields, formatFailureDiagnostic } from '../index.js'
 import { startMockHost } from './mock-host.mjs'
+import './image-tool.mjs'
 
 let passed = 0
 const failures = []
@@ -537,6 +538,59 @@ try {
       assert.deepEqual(response.body.data.keys.map(key => key.id), [11, 12, 13])
       assert.equal((await host.call('describe')).body.data.cost.automatic, true)
       assert.deepEqual(host.meterConfig.customBalances, balances)
+    } finally { await host.close() }
+  })
+
+  const directoryKeys = [
+    { id: 11, name: 'dev', group: 'default', status: 'enabled' },
+    { id: 12, name: 'prod', group: 'vip', status: 'enabled' },
+  ]
+  const keyDirectory = { keys: directoryKeys, total: 2, complete: true, autoGroups: [], autoGroupLimit: null, groups: [], groupDescriptions: false,
+    at: '2026-11-30T00:00:00.000Z' }
+
+  await test('image settings accept any directory Key and persist the default model and directory', async () => {
+    const host = await startMockHost(mock.origin, { ...emptyState(), selectedKeys: [boundKey], keyDirectory })
+    try {
+      const rejected = await host.call('imageSave', { keyId: 99 })
+      assert.equal(rejected.body.ok, false)
+      assert.equal(rejected.body.error.code, 'bad_input')
+      const saved = await host.call('imageSave', { keyId: 11, model: 'gpt-image-1', dir: 'D:\\out' })
+      assert.equal(saved.body.ok, true, JSON.stringify(saved.body))
+      assert.equal(saved.body.data.keyId, 11)
+      assert.equal(saved.body.data.model, 'gpt-image-1')
+      assert.equal(saved.body.data.dir, 'D:\\out')
+      assert.deepEqual(saved.body.data.keys.map(key => [key.id, key.selected]), [[11, true], [12, false]])
+      const described = await host.call('describe')
+      assert.equal(described.body.data.image.keyId, 11)
+      assert.equal(described.body.data.image.model, 'gpt-image-1')
+      assert.equal(described.body.data.image.keyName, 'dev')
+      await host.flush()
+      const stored = await host.readState()
+      assert.deepEqual(stored.image, { keyId: 11, model: 'gpt-image-1', dir: 'D:\\out' })
+    } finally { await host.close() }
+  })
+
+  await test('an unselected directory Key is revealed once instead of demanding a model selection', async () => {
+    const host = await startMockHost(mock.origin,
+      { ...emptyState(), selectedKeys: [boundKey], keyDirectory, image: { keyId: 12, model: '', dir: '' } },
+      { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY]] })
+    try {
+      const listed = await host.call('imageModels')
+      assert.equal(listed.body.ok, true, JSON.stringify(listed.body))
+      assert.equal(listed.body.data.keyId, 12)
+      assert.equal(host.secrets.get('NIKOAPI_IMAGE_KEY_12'), SECOND_MODEL_KEY)
+      assert.equal(host.secrets.has('NIKOAPI_API_KEY_12'), false, 'the image Key must not join the model routes')
+      const described = await host.call('describe')
+      assert.equal(described.body.data.image.keyConfigured, true)
+    } finally { await host.close() }
+  })
+
+  await test('the image catalogue stays empty until a Key is chosen', async () => {
+    const host = await startMockHost(mock.origin, emptyState())
+    try {
+      const result = await host.call('imageModels')
+      assert.equal(result.body.ok, true, JSON.stringify(result.body))
+      assert.deepEqual(result.body.data, { keyId: null, group: '', rows: [], at: null, model: null })
     } finally { await host.close() }
   })
 

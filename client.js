@@ -41,6 +41,13 @@ window.__ModuleLoader__.load({
       costScope: '计算器只接管已确认且路由有效的精确模型；同步时保留手工价格，配置变更最迟在下次费率同步时识别。', costStatus: '当前状态',
       unbound: '未绑定', bound: '已绑定', boundPartial: '已绑定（部分模型费率未知）', paused: '联动已暂停', syncError: '同步失败',
       refreshCost: '手动刷新', saveSettings: '保存设置',
+      tabImage: '生图',
+      imageKey: '生图 Key', imagePickKey: '选择一个 Key', imageNoKeys: '还没有 Key 目录：先连接管理令牌并在「Key 与分组」刷新。',
+      imageModel: '默认模型', imageDir: '默认输出目录', imageDirPlaceholder: '例如 D:\\NikoAPI',
+      imageRefresh: '刷新列表', imageSaved: '生图设置已保存', imageNoModels: '这个 Key 当前没有可用的生图模型。',
+      imageCacheAt: '模型列表读取于 {time}', imageNever: '尚未读取',
+      imageHint: '列表 = 该 Key 的全部模型 ∪ 站点生图模型（生图能力的排在前面），缓存 15 分钟；出图时可在对话里临时指定模型与目录。',
+      imagePerCall: '¥{price} / 次', imageMetered: '按量', imageDefault: '默认',
       versionMismatch: '插件正在更新，请重启 DSH 并刷新页面后重试。',
     }
     const en = {
@@ -78,6 +85,13 @@ window.__ModuleLoader__.load({
       costScope: 'Calculators cover confirmed models on exact routes; manual prices are preserved at sync checks and detected no later than the next rate sync.', costStatus: 'Current status',
       unbound: 'Not linked', bound: 'Linked', boundPartial: 'Linked (some rates are unknown)', paused: 'Link paused', syncError: 'Sync failed',
       refreshCost: 'Refresh now', saveSettings: 'Save settings',
+      tabImage: 'Image',
+      imageKey: 'Image key', imagePickKey: 'Pick a key', imageNoKeys: 'No key directory yet: connect a management token and refresh under "Keys and groups".',
+      imageModel: 'Default model', imageDir: 'Default output folder', imageDirPlaceholder: 'e.g. D:\\NikoAPI',
+      imageRefresh: 'Refresh list', imageSaved: 'Image settings saved', imageNoModels: 'This key exposes no image model right now.',
+      imageCacheAt: 'Model list read at {time}', imageNever: 'not read yet',
+      imageHint: 'The list is every model of this key plus the site image models (image-capable first), cached 15 minutes; a call may override model and folder.',
+      imagePerCall: '¥{price} / image', imageMetered: 'Metered', imageDefault: 'Default',
       versionMismatch: 'Plugin update in progress. Restart DSH and refresh this page.',
     }
     let translate = (key, values = {}) => {
@@ -233,7 +247,7 @@ window.__ModuleLoader__.load({
         if (result.cleared) { setNotice(t('saved')); return }
         setModelSnapshot(result); setTab('models')
       }
-      const tabs = [['keys', 'tabKeys'], ['models', 'tabModels'], ['cost', 'tabCost']]
+      const tabs = [['keys', 'tabKeys'], ['models', 'tabModels'], ['cost', 'tabCost'], ['image', 'tabImage']]
       return h('div', { className: 'nk-root', 'data-nikoapi-ui': 'multi-key-groups' }, h('style', null, CSS),
         h('div', null, h('div', { className: 'nk-title' }, t('title')), h('div', { className: 'nk-muted' }, t('subtitle'))),
         h('div', { className: 'nk-tabs', role: 'tablist' }, tabs.map(([id, label]) => h('button', { key: id, type: 'button', role: 'tab', className: 'nk-tab', 'aria-selected': tab === id, disabled: busy, onClick: () => setTab(id) }, t(label)))),
@@ -243,7 +257,73 @@ window.__ModuleLoader__.load({
           : h('div', { role: 'tabpanel', className: 'nk-stack' }, tab === 'keys'
             ? h(KeysTab, { info, busy, run, setInfo, setNotice, onPreview: preview, invalidate: () => setModelSnapshot(null) })
             : tab === 'models' ? h(ModelsTab, { info, busy, run, setInfo, setNotice, snapshot: modelSnapshot, setSnapshot: setModelSnapshot })
-              : h(CostTab, { info, busy, run, setInfo, setNotice })),
+              : tab === 'image' ? h(ImageTab, { info, busy, run, setInfo, setNotice })
+                : h(CostTab, { info, busy, run, setInfo, setNotice })),
+      )
+    }
+    function ImageTab({ info, busy, run, setInfo, setNotice }) {
+      const image = info.image ?? {}
+      const [keyId, setKeyId] = React.useState(() => image.keyId ?? '')
+      const [model, setModel] = React.useState(() => image.model ?? '')
+      const [dir, setDir] = React.useState(() => image.dir ?? '')
+      const [rows, setRows] = React.useState(() => image.models ?? [])
+      const [at, setAt] = React.useState(() => image.at ?? null)
+      React.useEffect(() => {
+        setKeyId(image.keyId ?? ''); setModel(image.model ?? ''); setDir(image.dir ?? '')
+        setRows(image.models ?? []); setAt(image.at ?? null)
+      }, [image.keyId, image.model, image.dir, image.models, image.at])
+      const persist = async patch => {
+        const result = await run(async () => {
+          const data = await call('imageSave', { ...patch })
+          setInfo(await call('describe'))
+          return data
+        })
+        if (result) setNotice(t('imageSaved'))
+        return result
+      }
+      const loadModels = async () => {
+        const result = await run(async () => {
+          const data = await call('imageModels', { force: true })
+          setRows(data.rows ?? []); setAt(data.at ?? null)
+          if (data.model) setModel(data.model)
+          return data
+        })
+        if (result && (result.rows ?? []).length === 0) setNotice(t('imageNoModels'))
+        return result
+      }
+      const keys = image.keys ?? []
+      const when = at ? new Date(at).toLocaleTimeString() : t('imageNever')
+      return h('div', { className: 'nk-stack' },
+        h('div', { className: 'nk-card' },
+          h('div', { className: 'nk-strong' }, t('imageKey')),
+          keys.length === 0
+            ? h('div', { className: 'nk-muted' }, t('imageNoKeys'))
+            : h('div', { className: 'nk-row' },
+              h('div', { className: 'nk-grow' }, h('select', { className: 'nk-input', value: keyId, disabled: busy, 'aria-label': t('imageKey'), onChange: event => setKeyId(event.target.value) },
+                h('option', { value: '' }, t('imagePickKey')),
+                keys.map(key => h('option', { key: key.id, value: key.id }, `${key.id} · ${key.name || key.id}${key.group ? ` · ${key.group}` : ''}`)))),
+              btn(t('saveSettings'), { disabled: busy || keyId === '', onClick: () => { void persist({ keyId: Number(keyId) }).then(result => { if (result) void loadModels() }) } }))),
+        h('div', { className: 'nk-card' },
+          h('div', { className: 'nk-row' },
+            h('div', { className: 'nk-grow' }, h('div', { className: 'nk-strong' }, t('imageModel')),
+              h('select', { className: 'nk-input', value: model, disabled: busy || !image.keyId, 'aria-label': t('imageModel'), onChange: event => { setModel(event.target.value); void persist({ model: event.target.value }) } },
+                h('option', { value: '' }, t('imageNever')),
+                rows.map(row => h('option', { key: row.id, value: row.id }, row.id)))),
+            btn(t('imageRefresh'), { disabled: busy || !image.keyId, onClick: () => { void loadModels() } })),
+          h('div', { className: 'nk-note' }, `${t('imageCacheAt', { time: when })} · ${t('imageHint')}`)),
+        h('div', { className: 'nk-card' },
+          h('div', { className: 'nk-strong' }, t('imageDir')),
+          h('div', { className: 'nk-row' },
+            h('div', { className: 'nk-grow' }, h('input', { className: 'nk-input', value: dir, placeholder: t('imageDirPlaceholder'), disabled: busy, 'aria-label': t('imageDir'), onChange: event => setDir(event.target.value) })),
+            btn(t('saveSettings'), { disabled: busy, onClick: () => { void persist({ dir }) } }))),
+        rows.length === 0
+          ? h('div', { className: 'nk-muted' }, image.keyId ? t('imageNoModels') : t('imagePickKey'))
+          : h('div', { className: 'nk-list' }, rows.map(row => h('div', { key: row.id, className: 'nk-row', 'data-image-model': row.id },
+            h('div', { className: 'nk-grow' }, h('div', { className: 'nk-strong' }, row.id)),
+            h('span', { className: 'nk-note' }, row.perCall === null || row.perCall === undefined ? t('imageMetered') : t('imagePerCall', { price: String(row.perCall) })),
+            model === row.id
+              ? h('span', { className: 'nk-note' }, t('imageDefault'))
+              : btn(t('imageDefault'), { disabled: busy, onClick: () => { setModel(row.id); void persist({ model: row.id }) } })))),
       )
     }
     function keysFromCache(info) {
