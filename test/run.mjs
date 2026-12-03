@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startMockNiko, PAT_FULL, PAT_READONLY, MODEL_KEY, SECOND_MODEL_KEY, THIRD_MODEL_KEY } from './mock-niko.mjs'
@@ -14,6 +15,10 @@ import { buildProviderRoute, findProvidersNamespace, groupProtocolMap, isGptMode
 import { isTrustedRequest, failureDiagnosticFields, formatFailureDiagnostic } from '../index.js'
 import { startMockHost } from './mock-host.mjs'
 import './image-tool.mjs'
+import './video-client.mjs'
+import './video-models.mjs'
+import './video-tool.mjs'
+import './video-references.mjs'
 
 let passed = 0
 const failures = []
@@ -294,6 +299,27 @@ try {
     assert.deepEqual(Object.keys(migratedRoutes.routes), ['nikoapi-11'])
     assert.deepEqual(migratedRoutes.removed, ['nikoapi-11-anthropic'])
   })
+  await test('state migration retains site-scoped image and video catalogues without persisting secrets or reference bytes', async () => {
+    const safe = mergeState({ version: 5, baseUrl: 'https://nikoapi.xyz', image: { keyId: 11, model: 'image-a', catalogues: [
+      { site: 'https://nikoapi.xyz', keyId: 11, model: 'image-a', at: '2026-12-02T00:00:00Z', models: [{ id: 'image-a', name: 'Image A', billing: 'per-call', perCall: 0.02 }] },
+    ] }, video: { keyId: 12, model: 'veo-a', catalogues: [
+      { site: 'https://nikoapi.xyz', keyId: 12, model: 'veo-a', at: '2026-12-02T00:00:01Z', models: [{ id: 'veo-a', name: 'Veo A', price: null, priceLabel: '¥0.60/次', priceDetail: '720p：¥0.60/次' }] },
+    ], tasks: [{ id: 'local-task', upstreamId: 'upstream-task', site: 'https://nikoapi.xyz', keyId: 12, model: 'veo-a', prompt: 'safe prompt', status: 'queued', submittedAt: '2026-12-02T00:00:00Z', completedAt: null, elapsedMs: null, nextPollAt: '2026-12-02T00:00:15Z', monitorAttempts: 2, estimatedCost: { known: true, label: '约 ¥0.60', detail: '¥0.60/次 × 1 次' }, actualCost: null, apiKey: 'secret', referenceImages: ['data:image/jpeg;base64,secret'], params: { aspect: 'landscape', seconds: 8, resolution: '720p', referencesCount: 1, referenceMode: 'references' } }] } })
+    assert.equal(safe.baseUrl, 'https://nikoapi.xyz')
+    assert.equal(safe.image.catalogues[0].models[0].perCall, 0.02)
+    assert.equal(safe.video.catalogues[0].models[0].id, 'veo-a')
+    assert.equal(safe.video.catalogues[0].models[0].priceLabel, '¥0.60/次')
+    assert.equal(safe.video.catalogues[0].models[0].priceDetail, '720p：¥0.60/次')
+    assert.equal(safe.video.tasks[0].upstreamId, 'upstream-task')
+    assert.equal(safe.video.tasks[0].params.referenceMode, 'references')
+    assert.equal(safe.video.tasks[0].estimatedCost.label, '约 ¥0.60')
+    assert.equal(safe.video.tasks[0].nextPollAt, '2026-12-02T00:00:15Z')
+    assert.equal(safe.video.tasks[0].monitorAttempts, 2)
+    assert.equal(Object.hasOwn(safe.video.tasks[0], 'apiKey'), false)
+    assert.equal(Object.hasOwn(safe.video.tasks[0], 'referenceImages'), false)
+    assert.equal(JSON.stringify(safe).includes('data:image/jpeg'), false)
+    assert.equal(JSON.stringify(safe).includes('secret'), false)
+  })
   await test('state roundtrip serializes concurrent writes without losing latest state', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'nikoapi-state-'))
     const file = join(dir, 'state.json')
@@ -301,7 +327,7 @@ try {
       await Promise.all(Array.from({ length: 20 }, (_, index) => writeState({ ...emptyState(), lastSyncedAt: String(index) }, file)))
       const stored = JSON.parse(await readFile(file, 'utf8'))
       assert.equal(stored.lastSyncedAt, '19')
-      assert.equal((await readState(file)).version, 4)
+      assert.equal((await readState(file)).version, 5)
       await writeState({ selectedKeys: [{ id: 11, name: 'dev', group: 'auto', autoGroups: ['default'], crossGroupRetry: true }] }, file)
       const restored = await readState(file)
       assert.deepEqual(restored.selectedKeys[0].autoGroups, ['default'])
@@ -413,7 +439,9 @@ try {
       assert.equal(await host.waitFor(() => host.meterConfig.customBalances.some(row => row.label === BALANCE_LABEL)), true, 'the balance entry was never created')
       const entry = host.meterConfig.customBalances.find(row => row.label === BALANCE_LABEL)
       assert.equal(entry.request.url, `${mock.origin}/api/user/self`)
-      assert.equal(entry.request.headers.Authorization, 'Bearer {{NIKOAPI_MANAGEMENT_TOKEN}}')
+      const credentialVar = host.meterConfig.customBalances.find(row => row.label === BALANCE_LABEL).request.headers.Authorization.match(/^Bearer \{\{([A-Za-z0-9_]+)\}\}$/)?.[1]
+      assert.equal(credentialVar, 'NIKOAPI_MANAGEMENT_TOKEN')
+      assert.equal(entry.request.headers.Authorization, `Bearer {{${credentialVar}}}`)
       assert.equal(entry.unit, 'CNY')
       assert.equal(entry.convertToDisplayCurrency, false)
       assert.deepEqual(entry.extract.remaining, { op: 'divide', path: 'data.quota', by: 500_000 })
@@ -421,7 +449,7 @@ try {
       await host.flush()
       assert.equal(host.stats.configUpdates, 1, 'the entry is written once, not on every refresh')
       const stored = await host.readState()
-      assert.deepEqual(stored.costBinding.balance, { url: `${mock.origin}/api/user/self`, credentialVar: 'NIKOAPI_MANAGEMENT_TOKEN' })
+      assert.deepEqual(stored.costBinding.balance, { url: `${mock.origin}/api/user/self`, credentialVar })
     } finally { await host.close() }
   })
 
@@ -451,6 +479,22 @@ try {
       assert.deepEqual(host.meterConfig.customBalances, template, 'the working template keeps its own interval and credential')
       assert.equal(host.stats.configUpdates, 0)
     } finally { await host.close() }
+  })
+
+  await test('balance binding updates only its owned credential reference and preserves user settings', async () => {
+    const first = planBalanceBinding({ customBalances: [], priceOverrides: {}, prices: { custom: {} } },
+      { origin: mock.origin, refreshMinutes: 15, credentialVar: 'NIKOAPI_MANAGEMENT_TOKEN' })
+    const original = { ...first.patch.customBalances[0], refreshMinutes: 37, display: 'remaining', customMarker: 'keep' }
+    const second = planBalanceBinding({ customBalances: [original] },
+      { origin: mock.origin, ownedBalance: first.balance, credentialVar: 'NIKOAPI_MANAGEMENT_TOKEN_NEW' })
+    assert.equal(second.changed, true)
+    assert.equal(second.patch.customBalances[0].request.headers.Authorization, 'Bearer {{NIKOAPI_MANAGEMENT_TOKEN_NEW}}')
+    assert.equal(second.patch.customBalances[0].refreshMinutes, 37)
+    assert.equal(second.patch.customBalances[0].display, 'remaining')
+    assert.equal(second.patch.customBalances[0].customMarker, 'keep')
+    const unchanged = planBalanceBinding({ customBalances: second.patch.customBalances },
+      { origin: mock.origin, ownedBalance: second.balance, credentialVar: 'NIKOAPI_MANAGEMENT_TOKEN_NEW' })
+    assert.equal(unchanged.changed, false)
   })
 
   await test('balance planning never touches prices', async () => {
@@ -566,19 +610,44 @@ try {
       assert.equal(described.body.data.image.keyName, 'dev')
       await host.flush()
       const stored = await host.readState()
-      assert.deepEqual(stored.image, { keyId: 11, model: 'gpt-image-1', dir: 'D:\\out' })
+      assert.equal(stored.image.keyId, 11)
+      assert.equal(stored.image.model, 'gpt-image-1')
+      assert.equal(stored.image.dir, 'D:\\out')
+      assert.deepEqual(stored.image.catalogues, [])
+    } finally { await host.close() }
+  })
+
+  await test('scoped credentials from the earlier build remain usable after upgrading without deleting them', async () => {
+    const hash = createHash('sha256').update(mock.origin).digest('hex').slice(0, 16)
+    const oldPat = `NIKOAPI_MANAGEMENT_TOKEN_${hash}`
+    const oldImage = `NIKOAPI_IMAGE_KEY_12_${hash}`
+    const oldVideo = `NIKOAPI_VIDEO_KEY_12_${hash}`
+    const host = await startMockHost(mock.origin,
+      { ...emptyState(), selectedKeys: [boundKey], keyDirectory, image: { keyId: 12, model: '', dir: '' }, video: { ...emptyState().video, keyId: 12 } },
+      { secrets: [[oldPat, PAT_FULL], [oldImage, SECOND_MODEL_KEY], [oldVideo, SECOND_MODEL_KEY], ['NIKOAPI_API_KEY_11', MODEL_KEY]] })
+    try {
+      assert.equal((await host.call('listKeys')).body.ok, true)
+      assert.equal(host.secrets.get('NIKOAPI_MANAGEMENT_TOKEN'), PAT_FULL)
+      assert.equal(host.secrets.get(oldPat), PAT_FULL, 'legacy credential remains intact')
+      assert.equal((await host.call('imageModels')).body.ok, true)
+      assert.equal((await host.call('videoModels')).body.ok, true)
+      assert.equal(host.secrets.get(oldImage), SECOND_MODEL_KEY)
+      assert.equal(host.secrets.get(oldVideo), SECOND_MODEL_KEY)
+      assert.equal(host.secrets.get('NIKOAPI_IMAGE_KEY_12'), undefined)
+      assert.equal(host.secrets.get('NIKOAPI_VIDEO_KEY_12'), undefined)
     } finally { await host.close() }
   })
 
   await test('an unselected directory Key is revealed once instead of demanding a model selection', async () => {
+    const patRef = 'NIKOAPI_MANAGEMENT_TOKEN'
     const host = await startMockHost(mock.origin,
       { ...emptyState(), selectedKeys: [boundKey], keyDirectory, image: { keyId: 12, model: '', dir: '' } },
-      { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY]] })
+      { secrets: [[patRef, PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY]] })
     try {
       const listed = await host.call('imageModels')
       assert.equal(listed.body.ok, true, JSON.stringify(listed.body))
       assert.equal(listed.body.data.keyId, 12)
-      assert.equal(host.secrets.get('NIKOAPI_IMAGE_KEY_12'), SECOND_MODEL_KEY)
+      assert.ok([...host.secrets].some(([ref, value]) => ref === 'NIKOAPI_IMAGE_KEY_12' && value === SECOND_MODEL_KEY))
       assert.equal(host.secrets.has('NIKOAPI_API_KEY_12'), false, 'the image Key must not join the model routes')
       const described = await host.call('describe')
       assert.equal(described.body.data.image.keyConfigured, true)
@@ -592,6 +661,226 @@ try {
       assert.equal(result.body.ok, true, JSON.stringify(result.body))
       assert.deepEqual(result.body.data, { keyId: null, group: '', rows: [], at: null, model: null })
     } finally { await host.close() }
+  })
+
+  await test('video Key list is separate from chat Keys and its catalogue survives host restart', async () => {
+    const patRef = 'NIKOAPI_MANAGEMENT_TOKEN'
+    const initial = { ...emptyState(), selectedKeys: [boundKey], keyDirectory, video: { ...emptyState().video } }
+    const host = await startMockHost(mock.origin, initial, { secrets: [[patRef, PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY]] })
+    let restored
+    try {
+      const configured = await host.call('videoSave', { keyId: 12 })
+      assert.equal(configured.body.ok, true, JSON.stringify(configured.body))
+      assert.equal(configured.body.data.keyId, 12)
+      assert.deepEqual(configured.body.data.models.map(row => row.id), ['gpt-test', 'gemini-test', 'veo-fast-test'])
+      assert.equal(configured.body.data.models.find(row => row.id === 'veo-fast-test')?.priceLabel, '720p ¥0.12/次 · 1080p ¥0.12/次 · 4K ¥0.24/次')
+      assert.ok([...host.secrets].some(([ref, value]) => ref === 'NIKOAPI_VIDEO_KEY_12' && value === SECOND_MODEL_KEY))
+      assert.equal(host.secrets.has('NIKOAPI_API_KEY_12'), false, 'video Key must not become an LLM provider credential')
+      assert.deepEqual((await host.call('describe')).body.data.connection.keys.map(row => row.id), [11])
+      assert.equal(mock.requests.get('/v1/videos') ?? 0, 0, 'configuration must not make a paid video request')
+      await host.flush()
+      restored = await host.readState()
+    } finally { await host.close() }
+    const modelCalls = mock.requests.get('/v1/models') ?? 0
+    const restarted = await startMockHost(mock.origin, restored, { secrets: [[patRef, PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY], ['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
+    try {
+      const cached = await restarted.call('videoModels')
+      assert.equal(cached.body.ok, true, JSON.stringify(cached.body))
+      assert.deepEqual(cached.body.data.rows.map(row => row.id), ['gpt-test', 'gemini-test', 'veo-fast-test'])
+      assert.equal(cached.body.data.rows.find(row => row.id === 'veo-fast-test')?.priceLabel, '720p ¥0.12/次 · 1080p ¥0.12/次 · 4K ¥0.24/次')
+      assert.equal(mock.requests.get('/v1/models') ?? 0, modelCalls, 're-entry should restore cache without another API request')
+    } finally { await restarted.close() }
+  })
+
+  await test('changed video tariffs invalidate a quote before any paid request', async () => {
+    const initial = { ...emptyState(), selectedKeys: [boundKey], keyDirectory, video: { ...emptyState().video } }
+    const host = await startMockHost(mock.origin, initial, { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
+    try {
+      await host.call('videoSave', { keyId: 12 })
+      const args = { model: 'veo-fast-test', prompt: 'A quote only', resolution: '720p', seconds: 4, aspect: 'landscape' }
+      const quote = await host.call('videoEstimate', args)
+      assert.equal(quote.body.ok, true, JSON.stringify(quote.body))
+      assert.equal(quote.body.data.estimate.label, '约 ¥0.12')
+      mock.setVideoRate(0.8)
+      const stale = await host.call('videoSubmit', { ...args, quoteId: quote.body.data.quoteId, confirmed: true })
+      assert.equal(stale.body.ok, true, JSON.stringify(stale.body))
+      assert.equal(stale.body.data.pricingChanged, true)
+      assert.equal(stale.body.data.requiresConfirmation, true)
+      assert.equal(stale.body.data.estimate.label, '约 ¥0.16')
+      assert.equal(mock.requests.get('/v1/videos') ?? 0, 0, 'stale estimate must not submit generation')
+    } finally { await host.close(); mock.setVideoRate(0.6) }
+  })
+
+  await test('video submit shows a quote before any paid request and startup monitoring downloads/reports completion', async () => {
+    const initial = { ...emptyState(), selectedKeys: [boundKey], keyDirectory, video: { ...emptyState().video } }
+    const patRef = 'NIKOAPI_MANAGEMENT_TOKEN'
+    let saved
+    let host = await startMockHost(mock.origin, initial, { secrets: [[patRef, PAT_FULL], ['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
+    try {
+      await host.call('imageSave', { dir: host.home })
+      const configured = await host.call('videoSave', { keyId: 12 })
+      assert.equal(configured.body.ok, true, JSON.stringify(configured.body))
+      const args = { model: 'veo-fast-test', prompt: 'A test clip', resolution: '720p', seconds: 4, aspect: 'landscape' }
+      const quote = await host.call('videoSubmit', args)
+      assert.equal(quote.body.ok, true, JSON.stringify(quote.body))
+      assert.equal(quote.body.data.requiresConfirmation, true)
+      assert.equal(quote.body.data.estimate.label, '约 ¥0.12')
+      assert.equal(mock.requests.get('/v1/videos') ?? 0, 0, 'quote phase must never submit a paid generation request')
+      const submitted = await host.call('videoSubmit', { ...args, quoteId: quote.body.data.quoteId, confirmed: true })
+      assert.equal(submitted.body.ok, true, JSON.stringify(submitted.body))
+      assert.equal(submitted.body.data.task.status, 'queued')
+      assert.equal(submitted.body.data.task.estimatedCost.label, '约 ¥0.12')
+      assert.equal(mock.requests.get('/v1/videos') ?? 0, 1, 'only the confirmed mock request is submitted')
+      await host.flush()
+      saved = await host.readState()
+    } finally { await host.close() }
+    const restarted = await startMockHost(mock.origin, saved, { secrets: [[patRef, PAT_FULL], ['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
+    try {
+      await new Promise(resolve => setTimeout(resolve, 16_000))
+      const persisted = await restarted.readState()
+      const task = persisted.video.tasks[0]
+      assert.equal(task.status, 'completed')
+      assert.ok(task.localPath.endsWith('.mp4'))
+      assert.ok(task.localPath.includes('视频'))
+      assert.equal(task.actualCost.amount, 0.12)
+      assert.equal(task.estimatedCost.label, '约 ¥0.12')
+      assert.ok(Number.isFinite(task.elapsedMs) && task.elapsedMs >= 0)
+      assert.ok(task.downloadedAt)
+      assert.equal(mock.requests.get('/v1/videos/mock-video-1') ?? 0, 1)
+      assert.equal(mock.requests.get('/v1/videos/mock-video-1/content') ?? 0, 1)
+    } finally { await restarted.close() }
+  })
+
+  await test('video tool uploads ordered local image files only after order and price confirmation', async () => {
+    const initial = { ...emptyState(), selectedKeys: [boundKey], keyDirectory, video: { ...emptyState().video } }
+    const host = await startMockHost(mock.origin, initial, { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
+    try {
+      const submittedBefore = mock.requests.get('/v1/videos') ?? 0
+      await host.call('videoSave', { keyId: 12 })
+      const objects = join(host.home, 'ai-generated-output')
+      await mkdir(objects, { recursive: true })
+      const png = (width, height, marker) => { const bytes = Buffer.alloc(25); Buffer.from([137,80,78,71,13,10,26,10]).copy(bytes); bytes.writeUInt32BE(width,16); bytes.writeUInt32BE(height,20); bytes[24] = marker; return bytes }
+      const first = join(objects, 'first.png'), second = join(objects, 'second.png')
+      await writeFile(first, png(20, 30, 1)); await writeFile(second, png(40, 50, 2))
+      const args = { model: 'veo-fast-test', prompt: 'Use the confirmed frames', resolution: '720p', seconds: 4, aspect: 'landscape',
+        referenceMode: 'start_end', referenceImagePaths: [first, second] }
+      const quote = await host.call('videoEstimate', args)
+      assert.equal(quote.body.ok, true, JSON.stringify(quote.body))
+      assert.equal(quote.body.data.requiresOrderConfirmation, true)
+      assert.deepEqual(quote.body.data.params.referenceOrder.map(row => row.filename), ['first.png', 'second.png'])
+      assert.equal(mock.requests.get('/v1/videos') ?? 0, submittedBefore, 'quote phase must not submit generation')
+      const refused = await host.call('videoSubmit', { ...args, quoteId: quote.body.data.quoteId, confirmed: true })
+      assert.equal(refused.body.ok, false, 'multi-image order must be separately confirmed')
+      assert.equal(mock.requests.get('/v1/videos') ?? 0, submittedBefore)
+      const reordered = await host.call('videoSubmit', { ...args, referenceImagePaths: [second, first], referenceOrderConfirmed: true,
+        quoteId: quote.body.data.quoteId, confirmed: true })
+      assert.equal(reordered.body.ok, false, 'quote must bind to exact image content and order')
+      const submitted = await host.call('videoSubmit', { ...args, referenceOrderConfirmed: true, quoteId: quote.body.data.quoteId, confirmed: true })
+      assert.equal(submitted.body.ok, true, JSON.stringify(submitted.body))
+      assert.equal(mock.requests.get('/v1/videos'), submittedBefore + 1)
+      const payload = mock.submittedVideoPayloads.at(-1)
+      assert.deepEqual(payload.input_reference.map(value => Buffer.from(value.split(',')[1], 'base64').at(-1)), [1, 2])
+      assert.equal(payload.reference_images, undefined)
+    } finally { await host.close() }
+  })
+
+  await test('video task cleanup removes completed and failed records but preserves active and unknown tasks', async () => {
+    const tasks = [
+      { id: 'done-1', status: 'completed', model: 'm1', createdAt: new Date().toISOString() },
+      { id: 'failed-1', status: 'failed', model: 'm1', error: 'rejected', createdAt: new Date().toISOString() },
+      { id: 'pending-1', status: 'queued', upstreamId: 'u1', model: 'm1', createdAt: new Date().toISOString() },
+      { id: 'unknown-1', status: 'unknown', model: 'm1', createdAt: new Date().toISOString() },
+    ]
+    const host = await startMockHost(mock.origin, { ...emptyState(), video: { ...emptyState().video, tasks } })
+    try {
+      const result = await host.call('videoClearCompleted')
+      assert.equal(result.body.ok, true, JSON.stringify(result.body))
+      assert.equal(result.body.data.removed, 2)
+      assert.deepEqual(result.body.data.tasks.map(task => task.id), ['pending-1', 'unknown-1'])
+      assert.equal((await host.readState()).video.tasks.length, 2)
+    } finally { await host.close() }
+  })
+
+  await test('upstream tasks recorded with unknown status remain pollable when their ID is known', async () => {
+    const now = new Date().toISOString()
+    const upstreamId = 'upstream-status-unknown'
+    const initial = { ...emptyState(), video: { ...emptyState().video, tasks: [{ id: 'local-unknown', upstreamId, site: mock.origin, keyId: 12,
+      model: 'veo-fast-test', prompt: 'saved task', status: 'unknown', progress: null, createdAt: now, submittedAt: now, params: { aspect: 'landscape', seconds: 4, resolution: '720p', referencesCount: 0, referenceMode: 'none' } }] } }
+    const host = await startMockHost(mock.origin, initial, { secrets: [['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
+    mock.registerVideoTask(upstreamId)
+    try {
+      const result = await host.call('videoStatus', { id: 'local-unknown' })
+      assert.equal(result.body.ok, true, JSON.stringify(result.body))
+      assert.equal(result.body.data.task.status, 'completed')
+      assert.equal(mock.requests.get(`/v1/videos/${upstreamId}`), 1)
+    } finally { await host.close() }
+  })
+
+  await test('upstream task failures become terminal failed records with the upstream reason', async () => {
+    const now = new Date().toISOString()
+    const upstreamId = 'upstream-task-failed'
+    const initial = { ...emptyState(), video: { ...emptyState().video, tasks: [{ id: 'local-failed', upstreamId, site: mock.origin, keyId: 12,
+      model: 'veo-fast-test', prompt: 'bad frame', status: 'in_progress', progress: 42, createdAt: now, submittedAt: now, params: { aspect: 'landscape', seconds: 4, resolution: '720p', referencesCount: 0, referenceMode: 'none' } }] } }
+    const host = await startMockHost(mock.origin, initial, { secrets: [['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
+    mock.failVideoTask(upstreamId, 'reference frame rejected by provider')
+    try {
+      const result = await host.call('videoStatus', { id: 'local-failed' })
+      assert.equal(result.body.ok, true, JSON.stringify(result.body))
+      assert.equal(result.body.data.task.status, 'failed')
+      assert.match(result.body.data.task.error, /reference frame rejected by provider/)
+    } finally { await host.close() }
+  })
+
+  await test('site changes preserve the same credentials and selected Keys while retaining task history', async () => {
+    const initial = { ...emptyState(), selectedKeys: [boundKey], image: { ...emptyState().image, keyId: 11, model: 'img-a' },
+      video: { ...emptyState().video, keyId: 12, model: 'video-a', catalogues: [{ site: mock.origin, keyId: 12, model: 'video-a', at: '2026-12-02T00:00:00.000Z', models: [{ id: 'video-a', name: 'video-a', price: null }] }],
+        tasks: [{ id: 'task-1', upstreamId: 'upstream-1', site: mock.origin, keyId: 12, model: 'video-a', prompt: 'keep history', status: 'queued', progress: 0, createdAt: '2026-12-02T00:00:00.000Z', params: { aspect: 'landscape', seconds: 8, resolution: '720p', referencesCount: 0, referenceMode: 'none' } }] } }
+    const secrets = [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_IMAGE_KEY_11', MODEL_KEY], ['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY], ['NIKOAPI_API_KEY_11', MODEL_KEY]]
+    const host = await startMockHost(mock.origin, initial, { secrets })
+    try {
+      const switched = await host.call('siteSave', { url: 'https://new-video-site.example' })
+      assert.equal(switched.body.ok, true, JSON.stringify(switched.body))
+      assert.equal(switched.body.data.site.origin, 'https://new-video-site.example')
+      assert.deepEqual(switched.body.data.connection.keys.map(row => row.id), [11])
+      assert.deepEqual([...host.secrets], secrets, 'site changes do not move, rename, or delete credentials')
+      const persisted = await host.readState()
+      assert.equal(persisted.selectedKeys[0].id, 11)
+      assert.equal(persisted.image.keyId, 11)
+      assert.equal(persisted.video.keyId, 12)
+      assert.equal(persisted.video.catalogues[0].site, mock.origin)
+      assert.equal(persisted.video.tasks[0].upstreamId, 'upstream-1')
+      assert.equal(persisted.video.tasks[0].site, mock.origin)
+    } finally { await host.close() }
+  })
+
+  await test('image model refresh reuses a legacy site-scoped Key after site change instead of revealing again', async () => {
+    const nextSite = await startMockNiko()
+    const legacyRef = `NIKOAPI_IMAGE_KEY_11_${createHash('sha256').update(mock.origin).digest('hex').slice(0, 16)}`
+    const initial = { ...emptyState(), selectedKeys: [boundKey], keyDirectory,
+      image: { ...emptyState().image, keyId: 11, catalogues: [{ site: mock.origin, keyId: 11, model: '', at: null, models: [] }] } }
+    const host = await startMockHost(mock.origin, initial, { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], [legacyRef, MODEL_KEY]] })
+    try {
+      const switched = await host.call('siteSave', { url: nextSite.origin })
+      assert.equal(switched.body.ok, true, JSON.stringify(switched.body))
+      const catalogue = await host.call('imageModels')
+      assert.equal(catalogue.body.ok, true, JSON.stringify(catalogue.body))
+      assert.ok(catalogue.body.data.rows.length > 0)
+      assert.equal(nextSite.requests.get('/api/token/11/key') ?? 0, 0, 'legacy local Key should be reused without upstream reveal')
+      assert.deepEqual([...host.secrets], [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], [legacyRef, MODEL_KEY]], 'credential references remain unchanged')
+    } finally { await host.close(); await nextSite.close() }
+  })
+
+  await test('connecting to a new site with an empty token reuses the saved management credential', async () => {
+    const nextSite = await startMockNiko()
+    const secrets = [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY], ['NIKOAPI_IMAGE_KEY_11', MODEL_KEY]]
+    const host = await startMockHost(mock.origin, { ...emptyState(), selectedKeys: [boundKey] }, { secrets })
+    try {
+      const result = await host.call('connect', { url: nextSite.origin })
+      assert.equal(result.body.ok, true, JSON.stringify(result.body))
+      assert.equal((await host.call('describe')).body.data.site.origin, nextSite.origin)
+      assert.deepEqual([...host.secrets], secrets, 'an empty token reuses existing credentials without rewriting them')
+      assert.deepEqual(result.body.data.selectedKeys.map(key => key.id), [11])
+    } finally { await host.close(); await nextSite.close() }
   })
 
   await test('browser fence compares transport protocol, origin and host', async () => {

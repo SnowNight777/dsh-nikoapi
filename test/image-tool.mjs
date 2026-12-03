@@ -12,6 +12,11 @@ const definition = createImageToolDefinition(value => {
 
 assert.equal(definition.name, 'nikoapi_image')
 assert.equal(options.parameters.prompt.required, true)
+assert.equal(options.parameters.size.type, 'string')
+assert.match(options.parameters.size.description, /2048x1152/)
+assert.match(options.parameters.size.description, /passed through to the upstream model/)
+assert.equal(options.parameters.size.enum, undefined)
+assert.equal(options.parameters.size.const, undefined)
 assert.equal(options.parameters.prompt.type, 'string')
 assert.equal(options.output.schema.type, 'object')
 assert.equal(options.output.schema.properties.content.required, true)

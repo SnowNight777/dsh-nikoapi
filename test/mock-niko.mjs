@@ -37,6 +37,9 @@ export async function startMockNiko(options = {}) {
   const keySecrets = new Map(initialKeySecrets)
   const modelCatalogs = new Map([...initialCatalogs].map(([key, ids]) => [key, [...ids]]))
   const models = new Map([...initialModels].map(([key, rows]) => [key, structuredClone(rows)]))
+  const videoTasks = new Map()
+  const submittedVideoPayloads = []
+  let nextVideoId = 1
   if (options.expressionModel) {
     models.set(MODEL_KEY, [...models.get(MODEL_KEY).filter(row => row.id !== 'tiered-test'), { id: 'tiered-test', object: 'model', supported_endpoint_types: ['openai'] }])
     modelCatalogs.set(MODEL_KEY, [...new Set([...modelCatalogs.get(MODEL_KEY), 'tiered-test'])])
@@ -44,6 +47,7 @@ export async function startMockNiko(options = {}) {
   const requests = new Map()
   const failures = new Set()
   let expression = 'p * 2'
+  let videoRate = 0.6
   const seenByTrap = []
   const groupUpdates = []
   const trap = createServer((req, res) => { if (typeof req.headers[TRAP_KEY_HEADER] === 'string') seenByTrap.push(req.headers[TRAP_KEY_HEADER]); send(res, 403, { success: false, message: 'forbidden' }) })
@@ -55,6 +59,28 @@ export async function startMockNiko(options = {}) {
     if (failures.has(url.pathname)) return send(res, 503, { success: false, message: 'synthetic upstream unavailable' })
     const token = bearer(req)
     if (url.pathname === '/api/status') return send(res, 200, { success: true, data: { version: '2026.11.06-78a1a249', quota_per_unit: 500000, quota_display_type: 'CNY', system_name: 'NikoAPI' } })
+    if (url.pathname === '/v1/videos' && req.method === 'POST') {
+      if (!modelCatalogs.has(token)) return send(res, 401, { success: false, message: 'invalid key' })
+      const input = await readBody(req), id = `mock-video-${nextVideoId++}`
+      submittedVideoPayloads.push(structuredClone(input))
+      videoTasks.set(id, { id, status: 'queued', prompt: input.prompt, params: input })
+      return send(res, 200, { data: { id, status: 'queued' } })
+    }
+    const videoContent = url.pathname.startsWith('/v1/videos/') && url.pathname.endsWith('/content') ? decodeURIComponent(url.pathname.slice('/v1/videos/'.length, -'/content'.length)) : ''
+    if (videoContent) {
+      const task = videoTasks.get(videoContent)
+      if (!task) return send(res, 404, { success: false, message: 'not found' })
+      const bytes = Buffer.from('mock-video')
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': bytes.length }); res.end(bytes); return
+    }
+    const videoStatus = url.pathname.startsWith('/v1/videos/') ? decodeURIComponent(url.pathname.slice('/v1/videos/'.length)) : ''
+    if (videoStatus && !videoStatus.includes('/')) {
+      const task = videoTasks.get(videoStatus)
+      if (!task) return send(res, 404, { success: false, message: 'not found' })
+      if (task.status === 'failed') return send(res, 200, { data: task })
+      task.status = 'completed'; task.progress = 100; task.actual_cost = 0.12; task.actual_cost_currency = 'CNY'
+      return send(res, 200, { data: task })
+    }
     if (url.pathname === '/redirect') { res.writeHead(302, { location: `http://127.0.0.1:${trapPort}/stolen` }); res.end(); return }
     if (url.pathname === '/api/token/') {
       if (![PAT_FULL, PAT_READONLY].includes(token)) return send(res, 401, { success: false, message: 'Unauthorized, invalid access token' })
@@ -85,7 +111,9 @@ export async function startMockNiko(options = {}) {
     }
     if (url.pathname === '/v1/models') {
       const rows = models.get(token)
-      return rows ? send(res, 200, { object: 'list', data: rows }) : send(res, 401, { success: false, message: 'invalid token' })
+      const videoOnly = token === SECOND_MODEL_KEY
+      if (!rows) return send(res, 401, { success: false, message: 'invalid token' })
+      return send(res, 200, { object: 'list', data: videoOnly ? [...rows, { id: 'veo-fast-test' }] : rows })
     }
     if (url.pathname === '/api/usage/token/') {
       if (!modelCatalogs.has(token)) return send(res, 401, { success: false, message: 'Invalid Bearer token' })
@@ -98,13 +126,17 @@ export async function startMockNiko(options = {}) {
       { model_name: 'gemini-test', quota_type: 0, model_ratio: 1, completion_ratio: 1.5, cache_ratio: 0.2, create_cache_ratio: 0.2, enable_groups: ['vip'], supported_endpoint_types: ['openai-response', 'gemini'] },
       { model_name: 'llama-test', quota_type: 0, model_ratio: 1, completion_ratio: 1, cache_ratio: 0.1, create_cache_ratio: 0.1, enable_groups: ['vip'] },
       { model_name: 'per-call-test', quota_type: 1, model_price: 0.02, enable_groups: ['default'] },
+      { model_name: 'veo-fast-test', quota_type: 0, billing_mode: 'tiered_expr', billing_expr: `u("resolution") == "720p" ? tier("720p", u("videos") * ${videoRate}) : u("resolution") == "1080p" ? tier("1080p", u("videos") * ${videoRate}) : tier("4k", u("videos") * ${videoRate * 2})`, billing_usage_schema: { videos: { type: 'number', unit: 'count', unitLabel: { zh: '次' } }, resolution: { enum: ['720p', '1080p', '4k'] } }, enable_groups: ['default', 'vip'] },
       { model_name: 'tiered-test', quota_type: 0, model_ratio: 1, billing_mode: 'tiered_expr', billing_expr: expression, enable_groups: ['default'] },
       { model_name: 'missing-ratio-test', quota_type: 0, model_ratio: 1, enable_groups: ['default'] },
     ], group_ratio: { default: 0.5, vip: 0.2, 'GPT官key': 0.15 }, usable_group: { default: '默认分组说明', vip: '开发分组说明', 'GPT官key': 'SVIP有效价' }, auto_groups: ['default', 'vip'] }, [PAT_FULL, PAT_READONLY].includes(token) ? { 'auth-version': 'synthetic-account-identity' } : {})
     return send(res, 404, { success: false, message: 'not found' })
   })
   await listen(site)
-  return { origin: `http://127.0.0.1:${site.address().port}`, trapOrigin: `http://127.0.0.1:${trapPort}`, seenByTrap, groupUpdates, requests, failures, keys, models, modelCatalogs,
+  return { origin: `http://127.0.0.1:${site.address().port}`, trapOrigin: `http://127.0.0.1:${trapPort}`, seenByTrap, groupUpdates, requests, failures, keys, models, modelCatalogs, submittedVideoPayloads,
+    setVideoRate(value) { videoRate = value },
+    registerVideoTask(id) { videoTasks.set(id, { id, status: 'queued', params: {} }) },
+    failVideoTask(id, message) { videoTasks.set(id, { id, status: 'failed', error: message, params: {} }) },
     setExpression(value) { expression = value },
     setModels(key, rows) { models.set(key, structuredClone(rows)); modelCatalogs.set(key, rows.map(row => row.id)) },
     async close() { await Promise.all([close(site), close(trap)]) } }

@@ -9,15 +9,30 @@ import { planBalanceBinding } from './lib/costmeter.js'
 import { createCatalogueCache, imageCatalogue, pickImageModel, quotedPerCall } from './lib/image-models.js'
 import { createImageClient, decodeImage, downloadImage, normalizeSize, saveImages } from './lib/image-client.js'
 import { createImageToolDefinition, imageToolFailureDiagnostic, installImageTool } from './lib/image-tool.js'
+import { createVideoToolDefinitions, installVideoTools } from './lib/video-tool.js'
+import { defineTool } from './lib/tool-definition.js'
 import { HttpError } from './lib/http.js'
 import { readFile } from 'node:fs/promises'
-import { basename, resolve } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { basename, join, resolve } from 'node:path'
+import { createVideoClient, normalizeSiteOrigin, normalizeVideoRequest, saveVideo } from './lib/video-client.js'
+import { priceVideoModels, estimateVideoPrice, priceFingerprint } from './lib/video-models.js'
+import { loadImageReferences } from './lib/video-references.js'
 
 export const name = 'nikoapi'
 export const inject = ['credentials']
 const PAT_REF = 'NIKOAPI_MANAGEMENT_TOKEN'
+const patRefFor = _site => PAT_REF
+const imageKeyRef = keyId => `NIKOAPI_IMAGE_KEY_${Number(keyId)}`
+const videoKeyRef = keyId => `NIKOAPI_VIDEO_KEY_${Number(keyId)}`
+const legacyPatRefFor = site => `${PAT_REF}_${createHash('sha256').update(site).digest('hex').slice(0, 16)}`
+const legacyImageKeyRef = (keyId, site) => `NIKOAPI_IMAGE_KEY_${Number(keyId)}_${createHash('sha256').update(site).digest('hex').slice(0, 16)}`
+const legacyVideoKeyRef = (keyId, site) => `NIKOAPI_VIDEO_KEY_${Number(keyId)}_${createHash('sha256').update(site).digest('hex').slice(0, 16)}`
 const DEFAULT_BASE_URL = 'https://nikoapi.xyz'
 const MAX_BODY_BYTES = 256 * 1024
+const UNKNOWN_TASK_MAX_AGE_MS = 24 * 60 * 60 * 1000
+const UNKNOWN_TASK_POLL_MS = 60 * 1000
+const MAX_VIDEO_BODY_BYTES = 8 * 1024 * 1024
 const fail = (code, message, extra = {}) => Object.assign(new Error(message), { code, ...extra })
 const pair = (keyId, modelId) => JSON.stringify([keyId, modelId])
 const safeFailure = error => {
@@ -30,7 +45,8 @@ const SAFE_FAILURE_CODES = new Set([
   'bad_input', 'credential_invalid', 'disposed', 'key_missing', 'llm_unavailable', 'models_none',
   'model_preview_failed', 'no_credentials', 'operation_failed', 'pat_missing', 'registration_unverified',
   'route_conflict', 'scope_missing', 'state_unavailable', 'unknown_method', 'upstream', 'image_key_missing',
-  'invalid_expression', 'unsupported_expression', 'unsupported_context', 'invalid_result', 'invalid_usage',
+  'invalid_expression', 'unsupported_expression', 'unsupported_context', 'invalid_result', 'invalid_usage', 'video_key_missing', 'submission_unknown', 'video_failed',
+  'bad_dir', 'network', 'rate_limited', 'timeout', 'too_large',
 ])
 const SAFE_NATIVE_CODES = new Set([
   'EACCES', 'EBUSY', 'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EEXIST', 'EHOSTUNREACH',
@@ -56,7 +72,7 @@ export function formatFailureDiagnostic(method, error, code) {
 }
 
 export function apply(ctx, config = {}) {
-  const origin = new URL(config.baseUrl || DEFAULT_BASE_URL).origin
+  let origin = new URL(config.baseUrl || DEFAULT_BASE_URL).origin
   let state = emptyState()
   let preview = null
   let disposed = false
@@ -71,8 +87,16 @@ export function apply(ctx, config = {}) {
   let startupRefresh = false
   let ownRouteRevision = null
   const slots = new Map()
-  const ready = readState().then(value => {
+  const videoQuotes = new Map()
+  const ready = readState().then(async value => {
     state = value
+    if (state.baseUrl) origin = state.baseUrl
+    const store = credentials()
+    const currentPat = await store?.resolve(PAT_REF).catch(() => null)
+    if (!currentPat?.value) {
+      const legacyPat = await store?.resolve(legacyPatRefFor(origin)).catch(() => null)
+      if (legacyPat?.value) await store.set(PAT_REF, legacyPat.value)
+    }
     // Registrations are process-local. A saved status is never proof of a live callback.
     state.costBinding = { ...state.costBinding, enabled: true, registeredCount: 0, lastStatus: 'waiting', lastMessage: '' }
   }).catch(error => { loadError = error })
@@ -85,7 +109,12 @@ export function apply(ctx, config = {}) {
   async function requirePat() {
     const store = credentials()
     if (!store) throw fail('no_credentials', 'credential store is unavailable')
-    const hit = await store.resolve(PAT_REF)
+    const ref = patRefFor(origin)
+    let hit = await store.resolve(ref)
+    if (!hit?.value) {
+      hit = await store.resolve(legacyPatRefFor(origin))
+      if (hit?.value) await store.set(ref, hit.value)
+    }
     if (!hit?.value) throw fail('pat_missing', 'save a management token first')
     return hit.value
   }
@@ -108,67 +137,389 @@ export function apply(ctx, config = {}) {
   const imageCatalogues = createCatalogueCache()
   const imageClient = () => createImageClient({ baseUrl: origin })
   /** Image Keys keep their own credential so rendering never joins the model routes. */
-  const imageKeyRef = keyId => `NIKOAPI_IMAGE_KEY_${Number(keyId)}`
   const imageKeyRow = keyId => state.keyDirectory?.keys?.find(key => key.id === keyId)
     ?? state.selectedKeys.find(key => key.id === keyId)
   /**
    * Resolves the configured image Key: reused when it is a selected Key, otherwise revealed once
    * with the management token and stored under its own credential name.
    */
+  function legacyCredentialSites(section, keyId) {
+    const entries = state[section]?.catalogues ?? []
+    return [...new Set([origin, state[section]?.catalogueSite, ...entries.filter(row => row.keyId === keyId).map(row => row.site)]
+      .filter(site => typeof site === 'string' && site.length > 0))]
+  }
   async function requireImageKey() {
     const keyId = Number.isSafeInteger(state.image?.keyId) && state.image.keyId > 0 ? state.image.keyId : null
     if (!keyId) throw fail('image_key_missing', 'choose an image key in NikoAPI settings first')
     if (!imageKeyRow(keyId)) throw fail('image_key_missing', `Key #${keyId} is not in the Key directory; refresh the Key list`)
     const store = credentials()
     if (!store) throw fail('no_credentials', 'credential store is unavailable')
-    const own = await store.resolve(imageKeyRef(keyId)).catch(() => null)
+    const ref = imageKeyRef(keyId)
+    const own = await store.resolve(ref).catch(() => null)
     if (own?.value) return { keyId, secret: own.value }
+    for (const site of legacyCredentialSites('image', keyId)) {
+      const prior = await store.resolve(legacyImageKeyRef(keyId, site)).catch(() => null)
+      if (prior?.value) return { keyId, secret: prior.value }
+    }
+    // A Key may already have a credential from its regular model connection. Reuse it
+    // even if it is no longer in the current selection; never reveal it again needlessly.
+    const existing = await store.resolve(keyRef(keyId)).catch(() => null)
+    if (existing?.value) return { keyId, secret: existing.value }
     if (state.selectedKeys.some(key => key.id === keyId)) return { keyId, secret: await requireKey(keyId) }
     const secret = await niko().revealKey(await requirePat(), keyId)
-    await store.set(imageKeyRef(keyId), secret)
+    await store.set(ref, secret)
     return { keyId, secret }
   }
-  /** The Key's own /v1/models filtered by the public price table; cached for a quarter hour. */
+  function catalogueEntry(section, keyId, site = origin) {
+    return (state[section]?.catalogues ?? []).find(row => row.site === site && row.keyId === keyId) ?? null
+  }
+  function cacheCatalogue(section, keyId, models, model, at = new Date().toISOString()) {
+    const rows = state[section].catalogues.filter(row => !(row.site === origin && row.keyId === keyId))
+    rows.push({ site: origin, keyId, models, model: model ?? '', at })
+    state[section] = { ...state[section], catalogues: rows.slice(-40), catalogueKeyId: keyId, catalogueSite: origin, models, model: model ?? '', at }
+  }
+  const videoClient = (site = origin) => createVideoClient({ baseUrl: site })
+  async function requireVideoKey(keyId = state.video?.keyId, site = origin) {
+    if (!Number.isSafeInteger(keyId) || keyId <= 0) throw fail('video_key_missing', 'choose a video key in NikoAPI settings first')
+    const store = credentials()
+    if (!store) throw fail('no_credentials', 'credential store is unavailable')
+    const ref = videoKeyRef(keyId)
+    const own = await store.resolve(ref).catch(() => null)
+    if (own?.value) return own.value
+    for (const legacySite of legacyCredentialSites('video', keyId)) {
+      const prior = await store.resolve(legacyVideoKeyRef(keyId, legacySite)).catch(() => null)
+      if (prior?.value) return prior.value
+    }
+    const existing = await store.resolve(keyRef(keyId)).catch(() => null)
+    if (existing?.value) return existing.value
+    const known = state.keyDirectory?.keys?.some(row => row.id === keyId) || state.selectedKeys.some(row => row.id === keyId)
+    if (site !== origin) throw fail('video_key_missing', `stored video credential for Key #${keyId} on its original site is missing`)
+    if (!known) throw fail('video_key_missing', `Key #${keyId} is not in this site's Key directory; refresh the Key list`)
+    const secret = await niko().revealKey(await requirePat(), keyId)
+    await store.set(ref, secret)
+    return secret
+  }
+  async function videoCatalogueFor({ force = false } = {}) {
+    const keyId = Number.isSafeInteger(state.video?.keyId) && state.video.keyId > 0 ? state.video.keyId : null
+    if (!keyId) return { keyId: null, rows: [], at: null, model: '' }
+    const cached = catalogueEntry('video', keyId)
+    const withPrices = async models => {
+      const pricing = await imageClient().pricing(await requirePat()).catch(() => null)
+      const key = imageKeyRow(keyId)
+      return priceVideoModels({ models, pricingRows: pricing?.rows, groupRatio: pricing?.groupRatio,
+        keyGroup: key?.group, autoGroups: key?.autoGroups })
+    }
+    if (!force && cached?.at) {
+      if (cached.models.every(row => typeof row.priceLabel === 'string')) return { keyId, rows: cached.models, at: cached.at, model: cached.model }
+      const rows = await withPrices(cached.models)
+      cacheCatalogue('video', keyId, rows, cached.model, cached.at)
+      await save()
+      return { keyId, rows, at: cached.at, model: cached.model }
+    }
+    const secret = await requireVideoKey(keyId)
+    const key = imageKeyRow(keyId)
+    const [availableModels, pricing] = await Promise.all([
+      videoClient().listModels(secret),
+      imageClient().pricing(await requirePat()).catch(() => null),
+    ])
+    const rows = priceVideoModels({ models: availableModels, pricingRows: pricing?.rows, groupRatio: pricing?.groupRatio,
+      keyGroup: key?.group, autoGroups: key?.autoGroups })
+    const selected = rows.some(row => row.id === state.video.model) ? state.video.model : rows[0]?.id ?? ''
+    const at = new Date().toISOString()
+    cacheCatalogue('video', keyId, rows, selected, at)
+    state.video.model = selected
+    await save()
+    return { keyId, rows, at, model: selected }
+  }
+  async function describeVideo() {
+    const keyId = Number.isSafeInteger(state.video?.keyId) && state.video.keyId > 0 ? state.video.keyId : null
+    const cached = keyId ? catalogueEntry('video', keyId) : null
+    const credential = keyId ? await Promise.all([
+      credentials()?.describe(videoKeyRef(keyId)).catch(() => ({ configured: false })),
+      credentials()?.describe(legacyVideoKeyRef(keyId, origin)).catch(() => ({ configured: false })),
+    ]) : []
+    return { keyId, model: state.video?.model ?? '', dir: state.image?.dir ?? '',
+      models: cached?.models ?? [], at: cached?.at ?? null, keyConfigured: credential.some(row => row?.configured === true),
+      tasks: (state.video?.tasks ?? []).map(task => ({ ...task })) }
+  }
+  async function saveVideoConfig({ keyId, model }) {
+    const previous = state.video.keyId
+    if (keyId !== undefined) {
+      if (keyId === null) state.video.keyId = null
+      else if (!Number.isSafeInteger(keyId) || keyId <= 0 || !imageKeyRow(keyId)) throw fail('bad_input', 'the video key id must be in this site\'s Key directory')
+      else state.video.keyId = keyId
+      if (previous !== state.video.keyId) {
+        const entry = catalogueEntry('video', state.video.keyId)
+        state.video.model = entry?.model ?? ''
+      }
+    }
+    if (model !== undefined) {
+      if (typeof model !== 'string' || model.length > 512) throw fail('bad_input', 'the default video model must be a short string')
+      state.video.model = model.trim()
+      const entry = catalogueEntry('video', state.video.keyId)
+      if (entry) entry.model = state.video.model
+    }
+    await save()
+    return describeVideo()
+  }
+  async function videoEstimateInput(input = {}) {
+    const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : state.video.model
+    const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : ''
+    if (!prompt) throw fail('bad_input', 'a video prompt is required')
+    if (Object.hasOwn(input, 'referenceImages')) throw fail('bad_input', 'pass local image file paths, not image bytes')
+    const references = await loadImageReferences(input.referenceImagePaths)
+    const referenceMode = input.referenceMode ?? (references.dataUrls.length === 1 ? 'start_end' : references.dataUrls.length ? undefined : 'none')
+    if (references.dataUrls.length > 1 && !referenceMode) throw fail('bad_input', 'choose start_end or references mode for multiple images')
+    const normalized = normalizeVideoRequest({ ...input, prompt, referenceImages: references.dataUrls, referenceMode, model })
+    return { model, normalized, referenceImages: references.dataUrls, referenceSignature: references.signature, referenceOrder: references.order,
+      referenceOrderConfirmed: input.referenceOrderConfirmed === true }
+  }
+  async function currentVideoPricing(keyId, site) {
+    const pat = await requirePat()
+    const client = createNikoClient({ baseUrl: site })
+    const [pricing, listing] = await Promise.all([client.pricing(pat), client.allKeys(pat)])
+    const metadata = listing.items.find(row => row.id === keyId)
+    if (!metadata) throw fail('bad_input', 'the selected video Key is no longer available on this site')
+    const key = directoryKeyMetadata(metadata)
+    return { pricing, key }
+  }
+  async function createVideoQuote(input = {}) {
+    const { model, normalized, referenceImages, referenceSignature, referenceOrder, referenceOrderConfirmed } = await videoEstimateInput(input)
+    const catalogue = await videoCatalogueFor()
+    if (!catalogue.rows.some(row => row.id === model)) throw fail('bad_input', 'choose a model from the current video Key list')
+    const keyId = state.video.keyId, site = origin
+    if (!keyId) throw fail('bad_input', 'select a video Key before requesting an estimate')
+    const { pricing, key } = await currentVideoPricing(keyId, site)
+    const estimate = estimateVideoPrice({ modelId: model, resolution: normalized.resolution, seconds: normalized.seconds,
+      pricingRows: pricing.rows, groupRatio: pricing.groupRatio, keyGroup: key.group, autoGroups: key.autoGroups })
+    const pricingVersion = priceFingerprint({ modelId: model, pricingRows: pricing.rows, groupRatio: pricing.groupRatio,
+      keyGroup: key.group, autoGroups: key.autoGroups })
+    const quoteId = randomUUID()
+    const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString()
+    videoQuotes.set(quoteId, { site, keyId, model, prompt: typeof input.prompt === 'string' ? input.prompt.trim() : '', params: {
+      aspect: normalized.aspect, seconds: normalized.seconds, resolution: normalized.resolution,
+      referencesCount: normalized.referencesCount, referenceMode: normalized.referenceMode, referenceSignature }, estimate, pricingVersion, expiresAt })
+    for (const [id, quote] of videoQuotes) if (Date.parse(quote.expiresAt) < Date.now()) videoQuotes.delete(id)
+    while (videoQuotes.size > 100) videoQuotes.delete(videoQuotes.keys().next().value)
+    const requiresOrderConfirmation = referenceOrder.length > 1 && !referenceOrderConfirmed
+    return { quoteId, expiresAt, model, estimate, params: { resolution: normalized.resolution, seconds: normalized.seconds, aspect: normalized.aspect,
+      referenceMode: normalized.referenceMode, referenceOrder }, requiresOrderConfirmation,
+      referenceOrderConfirmed: referenceOrder.length <= 1 || referenceOrderConfirmed }
+  }
+  async function estimateVideo(input = {}) { return createVideoQuote(input) }
+  async function submitVideo(input = {}, exec = {}) {
+    if (exec?.signal?.aborted) throw fail('operation_failed', 'video request was cancelled before submission')
+    if (input.confirmed !== true || typeof input.quoteId !== 'string') {
+      return { requiresConfirmation: true, ...(await createVideoQuote(input)) }
+    }
+    const quote = videoQuotes.get(input.quoteId)
+    if (!quote || Date.parse(quote.expiresAt) <= Date.now()) throw fail('bad_input', 'video estimate expired or not found; request a fresh estimate first')
+    const { model, normalized, referenceImages, referenceSignature, referenceOrder, referenceOrderConfirmed } = await videoEstimateInput(input)
+    const params = { aspect: normalized.aspect, seconds: normalized.seconds, resolution: normalized.resolution,
+      referencesCount: normalized.referencesCount, referenceMode: normalized.referenceMode, referenceSignature }
+    if (referenceOrder.length > 1 && input.confirmed === true && !referenceOrderConfirmed) throw fail('bad_input', 'confirm the displayed image order with the user before submitting')
+    if (quote.site !== origin || quote.keyId !== state.video.keyId || quote.model !== model || quote.prompt !== normalized.prompt || JSON.stringify(quote.params) !== JSON.stringify(params)) {
+      throw fail('bad_input', 'video estimate no longer matches the current site, Key, model or request; request a fresh estimate')
+    }
+    const catalogue = await videoCatalogueFor()
+    if (!catalogue.rows.some(row => row.id === model)) throw fail('bad_input', 'choose a model from the current video Key list')
+    const keyId = state.video.keyId, site = origin
+    const { pricing, key } = await currentVideoPricing(keyId, site)
+    const currentEstimate = estimateVideoPrice({ modelId: model, resolution: normalized.resolution, seconds: normalized.seconds,
+      pricingRows: pricing.rows, groupRatio: pricing.groupRatio, keyGroup: key.group, autoGroups: key.autoGroups })
+    const currentFingerprint = priceFingerprint({ modelId: model, pricingRows: pricing.rows, groupRatio: pricing.groupRatio,
+      keyGroup: key.group, autoGroups: key.autoGroups })
+    if (currentFingerprint !== quote.pricingVersion || JSON.stringify(currentEstimate) !== JSON.stringify(quote.estimate)) {
+      videoQuotes.delete(input.quoteId)
+      return { requiresConfirmation: true, pricingChanged: true, ...(await createVideoQuote({ ...input, quoteId: undefined, confirmed: undefined })) }
+    }
+    videoQuotes.delete(input.quoteId)
+    const secret = await requireVideoKey(keyId, site)
+    const now = new Date().toISOString()
+    const task = { id: '', upstreamId: '', site, keyId, model, prompt: normalized.prompt, status: 'unknown', progress: null,
+      createdAt: now, submittedAt: now, completedAt: null, downloadedAt: null, updatedAt: now, expiresAt: null, localPath: '', error: 'submission outcome unknown; do not resubmit automatically',
+      estimatedCost: quote.estimate, actualCost: null, nextPollAt: null, monitorAttempts: 0,
+      params }
+    try {
+      const result = await videoClient(site).submit(secret, { ...input, model, referenceImages, referenceMode: normalized.referenceMode })
+      task.id = result.id; task.upstreamId = result.id; task.status = result.status; task.progress = result.progress; task.expiresAt = result.expiresAt; task.error = ''
+      task.completedAt = result.status === 'completed' ? now : null
+      task.nextPollAt = result.status === 'completed' ? null : new Date(Date.now() + 15_000).toISOString()
+    } catch (error) {
+      if (error?.code === 'upstream_rejected' || [400, 422].includes(error?.status)) {
+        task.id = `failed-${randomUUID()}`
+        task.status = 'failed'
+        task.error = String(error.message ?? 'video request was rejected').slice(0, 500)
+        task.updatedAt = new Date().toISOString()
+        task.nextPollAt = null
+        state.video.tasks = [task, ...state.video.tasks].slice(0, 30)
+        await save()
+        return { task: { ...task }, submissionFailed: true }
+      }
+      if (error?.code !== 'submission_unknown' && error?.code !== 'timeout' && error?.code !== 'network') throw error
+      task.id = `unknown-${randomUUID()}`
+      task.status = 'unknown'
+      task.error = 'the submit request may have reached the site, but no task id was received; check the site before trying again'
+      state.video.tasks = [task, ...state.video.tasks].slice(0, 30)
+      await save()
+      return { task: { ...task }, submissionUnknown: true }
+    }
+    state.video.tasks = [task, ...state.video.tasks.filter(row => row.id !== task.id)].slice(0, 30)
+    await save()
+    return { task: { ...task }, estimate: quote.estimate }
+  }
+  async function updateVideoStatus({ id }) {
+    if (typeof id !== 'string' || !id) throw fail('bad_input', 'a video task id is required')
+    const task = state.video.tasks.find(row => row.id === id)
+    if (!task) throw fail('bad_input', 'video task was not found in local history')
+    if (!task.upstreamId) return { task: { ...task } }
+    const secret = await requireVideoKey(task.keyId, task.site)
+    let result
+    try { result = await videoClient(task.site).status(secret, task.upstreamId) }
+    catch (error) {
+      if (error?.code === 'upstream_rejected' || [400, 404, 422].includes(error?.status)) {
+        task.status = 'failed'
+        task.error = String(error.message ?? 'upstream task could not be read').slice(0, 500)
+        task.updatedAt = new Date().toISOString()
+        task.nextPollAt = null
+        task.monitorAttempts = 0
+        await save()
+        return { task: { ...task } }
+      }
+      throw error
+    }
+    const previousStatus = task.status
+    task.status = result.status; task.progress = result.progress; task.expiresAt = result.expiresAt ?? task.expiresAt
+    if (result.actualCost) task.actualCost = result.actualCost
+    if (result.status === 'completed' && !task.completedAt) {
+      task.completedAt = new Date().toISOString()
+      const start = Date.parse(task.submittedAt ?? task.createdAt), end = Date.parse(task.completedAt)
+      task.elapsedMs = Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : null
+    }
+    task.error = result.error; task.updatedAt = new Date().toISOString()
+    task.monitorAttempts = 0
+    task.nextPollAt = task.status === 'unknown' ? new Date(Date.now() + UNKNOWN_TASK_POLL_MS).toISOString()
+      : ['queued', 'in_progress'].includes(task.status) ? new Date(Date.now() + 15_000).toISOString() : null
+    if (previousStatus !== 'completed' && task.status === 'completed') task.error = ''
+    await save()
+    return { task: { ...task } }
+  }
+  function videoTaskReport(task) {
+    const elapsedMs = task.elapsedMs ?? (() => {
+      const start = Date.parse(task.submittedAt ?? task.createdAt), end = Date.parse(task.completedAt)
+      return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : null
+    })()
+    return { task: { ...task }, file: task.localPath || '', elapsedMs,
+      estimatedCost: task.estimatedCost ?? { known: false, label: '费用未知', detail: '' },
+      actualCost: task.actualCost ?? null,
+      costReport: task.actualCost ? '上游实际扣费' : '实际扣费未提供；仅有生成前估算' }
+  }
+  async function downloadVideo({ id }, exec = {}) {
+    if (typeof id !== 'string' || !id) throw fail('bad_input', 'a video task id is required')
+    const task = state.video.tasks.find(row => row.id === id)
+    if (!task || !task.upstreamId) throw fail('bad_input', 'video task has no retrievable upstream task id')
+    if (task.status !== 'completed') throw fail('bad_input', 'video is not complete yet; refresh task status')
+    if (task.localPath) return videoTaskReport(task)
+    if (exec?.signal?.aborted) throw fail('operation_failed', 'video download was cancelled')
+    const secret = await requireVideoKey(task.keyId, task.site)
+    const bytes = await videoClient(task.site).content(secret, task.upstreamId)
+    const path = await saveVideo(bytes, { dir: state.image.dir, baseDir: exec?.cwd ?? process.cwd(), at: new Date(task.createdAt ?? Date.now()), taskId: task.upstreamId })
+    task.localPath = path; task.downloadedAt = new Date().toISOString(); task.updatedAt = task.downloadedAt; task.error = ''
+    await save()
+    return videoTaskReport(task)
+  }
+  async function clearCompletedVideoTasks() {
+    const before = state.video.tasks ?? []
+    const isTerminal = task => ['completed', 'failed'].includes(task.status)
+    const removed = before.filter(isTerminal).length
+    if (!removed) return { removed: 0, tasks: before.map(task => ({ ...task })) }
+    state.video.tasks = before.filter(task => !isTerminal(task))
+    await save()
+    return { removed, tasks: state.video.tasks.map(task => ({ ...task })) }
+  }
+  async function configureVideoKey({ keyId }) {
+    const result = await saveVideoConfig({ keyId })
+    if (keyId !== null && keyId !== undefined) {
+      const secret = await requireVideoKey(Number(keyId), origin)
+      await credentials().set(videoKeyRef(Number(keyId), origin), secret)
+      await videoCatalogueFor()
+    }
+    return describeVideo()
+  }
+  async function describeSite() { return { origin, defaultOrigin: DEFAULT_BASE_URL } }
+  async function saveSite({ url }) {
+    const next = normalizeSiteOrigin(url)
+    if (next === origin) return describe()
+    origin = next
+    state.baseUrl = next
+    // Credentials and selected Keys are intentionally site-independent: changing the endpoint
+    // must keep using the user's existing credentials rather than silently isolating or deleting them.
+    state.site = null
+    state.image = { ...state.image, models: [], catalogueSite: next, at: null }
+    state.video = { ...state.video, models: [], catalogueSite: next, at: null }
+    imageCatalogues.clear(); bump()
+    await save()
+    if (state.registration.routes.length) await writeRoutes(entriesFor())
+    return describe()
+  }
+  /** The Key's own /v1/models filtered by the public price table; restored from persisted per-site/key cache. */
   async function imageCatalogueFor({ force = false } = {}) {
     const keyId = Number.isSafeInteger(state.image?.keyId) && state.image.keyId > 0 ? state.image.keyId : null
     if (!keyId) return { keyId: null, group: '', rows: [], at: null, model: null }
-    const cacheKey = `${origin}|${keyId}`
-    const cached = force ? null : imageCatalogues.read(cacheKey)
+    const persisted = catalogueEntry('image', keyId)
+    const cached = force ? null : imageCatalogues.read(`${origin}|${keyId}`)
     if (cached) return cached
+    if (!force && persisted?.at) {
+      const hydrated = { keyId, group: imageKeyRow(keyId)?.group ?? '', rows: persisted.models, at: persisted.at, model: persisted.model }
+      imageCatalogues.write(`${origin}|${keyId}`, hydrated)
+      return hydrated
+    }
     const { secret } = await requireImageKey()
     const client = imageClient()
     const [models, pricing] = await Promise.all([client.listModels(secret), client.pricing()])
     const keyRow = imageKeyRow(keyId)
     const rows = imageCatalogue({ models, pricingRows: pricing.rows, groupRatio: pricing.groupRatio, keyGroup: keyRow?.group })
-    const value = { keyId, group: keyRow?.group ?? '', rows, at: new Date().toISOString(), model: pickImageModel(rows, state.image.model) }
-    return imageCatalogues.write(cacheKey, value)
+    const model = pickImageModel(rows, persisted?.model || state.image.model)
+    const at = new Date().toISOString()
+    cacheCatalogue('image', keyId, rows, model, at)
+    state.image.model = model ?? ''
+    await save()
+    const value = { keyId, group: keyRow?.group ?? '', rows, at, model }
+    return imageCatalogues.write(`${origin}|${keyId}`, value)
   }
   async function describeImage() {
     const keyId = Number.isSafeInteger(state.image?.keyId) && state.image.keyId > 0 ? state.image.keyId : null
     const keyRow = imageKeyRow(keyId)
-    const credential = keyId ? await credentials()?.describe(imageKeyRef(keyId)).catch(() => ({ configured: false })) : null
-    const cached = keyId ? imageCatalogues.read(`${origin}|${keyId}`) : null
+    const credential = keyId ? await Promise.all([imageKeyRef(keyId), keyRef(keyId), ...legacyCredentialSites('image', keyId).map(site => legacyImageKeyRef(keyId, site))]
+      .map(ref => credentials()?.describe(ref).catch(() => ({ configured: false })))) : []
+    const cached = keyId ? (catalogueEntry('image', keyId) ?? imageCatalogues.read(`${origin}|${keyId}`)) : null
     const selectedIds = new Set(state.selectedKeys.map(key => key.id))
     const directory = state.keyDirectory?.keys ?? []
     return {
-      keyId, keyName: keyRow?.name ?? '', keyGroup: keyRow?.group ?? '', keyConfigured: credential?.configured === true,
+      keyId, keyName: keyRow?.name ?? '', keyGroup: keyRow?.group ?? '', keyConfigured: credential.some(row => row?.configured === true),
       model: state.image?.model ?? '', dir: state.image?.dir ?? '', at: cached?.at ?? null,
-      models: cached?.rows ?? [],
+      models: cached?.rows ?? cached?.models ?? [],
       keys: (directory.length ? directory : state.selectedKeys)
         .map(key => ({ id: key.id, name: key.name, group: key.group, status: key.status, selected: selectedIds.has(key.id) })),
     }
   }
   async function saveImageConfig({ keyId, model, dir }) {
+    const previous = state.image.keyId
     if (keyId !== undefined) {
       if (keyId === null) state.image.keyId = null
       else if (!Number.isSafeInteger(keyId) || keyId <= 0) throw fail('bad_input', 'the image key id must be a positive integer')
       else if (!imageKeyRow(keyId)) throw fail('bad_input', `Key #${keyId} is not in the Key directory; refresh the Key list`)
       else state.image.keyId = keyId
-      imageCatalogues.clear()
+      if (previous !== state.image.keyId) {
+        imageCatalogues.clear()
+        state.image.model = catalogueEntry('image', state.image.keyId)?.model ?? ''
+      }
     }
     if (model !== undefined) {
       if (typeof model !== 'string' || model.length > 256) throw fail('bad_input', 'the default image model must be a short string')
       state.image.model = model.trim()
+      const entry = catalogueEntry('image', state.image.keyId)
+      if (entry) entry.model = state.image.model
     }
     if (dir !== undefined) {
       if (typeof dir !== 'string' || dir.length > 1024) throw fail('bad_input', 'the output directory must be a string under 1024 characters')
@@ -265,7 +616,7 @@ export function apply(ctx, config = {}) {
   /** Pure local read; opening Settings never lists remote Keys or starts a refresh. */
   async function describe() {
     const store = credentials()
-    const pat = await store?.describe(PAT_REF).catch(() => ({ configured: false }))
+    const pat = await store?.describe(patRefFor(origin)).catch(() => ({ configured: false }))
     const keys = []
     for (const key of state.selectedKeys) {
       const info = await store?.describe(keyRef(key.id)).catch(() => ({ configured: false }))
@@ -275,7 +626,7 @@ export function apply(ctx, config = {}) {
       connection: { managementToken: { configured: pat?.configured === true, writable: pat?.writable !== false }, keys, primaryKeyId: keys[0]?.id ?? null },
       keyDirectory: { ...state.keyDirectory, selectedKeys: state.selectedKeys },
       confirmed: state.confirmed, cost: costDescription(), lastSyncedAt: state.lastSyncedAt, modelRegistration: describeRegistration(),
-      image: await describeImage() }
+      image: await describeImage(), video: await describeVideo() }
   }
   function removeSlot(id) {
     const slot = slots.get(id)
@@ -372,7 +723,7 @@ export function apply(ctx, config = {}) {
       } catch { /* the switch is advisory; price calculators keep working without it */ }
     }
     if (typeof service.updateConfig === 'function') {
-      const planned = planBalanceBinding(meterConfig, { origin, refreshMinutes: state.costBinding.refreshMinutes, ownedBalance: state.costBinding.balance })
+      const planned = planBalanceBinding(meterConfig, { origin, refreshMinutes: state.costBinding.refreshMinutes, ownedBalance: state.costBinding.balance, credentialVar: patRefFor(origin) })
       if (planned.changed && planned.patch) {
         try {
           await service.updateConfig(planned.patch)
@@ -455,11 +806,18 @@ export function apply(ctx, config = {}) {
     else await syncCosts()
     return { site, ...state.keyDirectory, selectedKeys: state.selectedKeys }
   }
-  async function connect({ managementToken }) {
-    if (typeof managementToken !== 'string' || !managementToken.trim()) throw fail('bad_input', 'management token is empty')
-    const token = managementToken.trim()
-    await niko().listKeys(token, { size: 1 })
-    await credentials().set(PAT_REF, token)
+  async function connect({ managementToken, url }) {
+    const nextOrigin = url === undefined ? origin : normalizeSiteOrigin(url)
+    const supplied = typeof managementToken === 'string' ? managementToken.trim() : ''
+    let token = supplied
+    if (!token) {
+      try { token = await requirePat() }
+      catch (error) { if (error?.code === 'pat_missing') throw fail('bad_input', 'enter a management token or save one before changing sites'); throw error }
+    }
+    const probe = createNikoClient({ baseUrl: nextOrigin })
+    await probe.listKeys(token, { size: 1 })
+    if (nextOrigin !== origin) await saveSite({ url: nextOrigin })
+    if (supplied) await credentials().set(PAT_REF, token)
     bump()
     return listKeys()
   }
@@ -694,14 +1052,43 @@ export function apply(ctx, config = {}) {
     clearCalculators()
     await writeRoutes([])
     const store = credentials()
-    if (Number.isSafeInteger(state.image?.keyId) && state.image.keyId > 0) await store.unset(imageKeyRef(state.image.keyId))
+    if (Number.isSafeInteger(state.image?.keyId) && state.image.keyId > 0) await store.unset(imageKeyRef(state.image.keyId, origin))
+    if (Number.isSafeInteger(state.video?.keyId) && state.video.keyId > 0) await store.unset(videoKeyRef(state.video.keyId, origin))
     for (const key of state.selectedKeys) await store.unset(keyRef(key.id))
-    await store.unset(API_KEY_ENV); await store.unset(PAT_REF)
+    await store.unset(API_KEY_ENV); await store.unset(patRefFor(origin))
     state = emptyState(); bump()
     await save()
     return describe()
   }
 
+  async function monitorVideoTasks() {
+    const now = Date.now()
+    const task = state.video.tasks.find(row => {
+      const due = !row.nextPollAt || !Number.isFinite(Date.parse(row.nextPollAt)) || Date.parse(row.nextPollAt) <= now
+      const start = Date.parse(row.submittedAt ?? row.createdAt)
+      const deadline = Number.isFinite(Date.parse(row.expiresAt)) ? Date.parse(row.expiresAt) : Number.isFinite(start) ? start + UNKNOWN_TASK_MAX_AGE_MS : now
+      const withinUnknownWindow = row.status !== 'unknown' || now <= deadline
+      return Boolean(row.upstreamId && due && withinUnknownWindow && (['queued', 'in_progress', 'unknown'].includes(row.status) || row.status === 'completed' && !row.localPath))
+    })
+    if (!task) return false
+    try {
+      if (task.status !== 'completed') await updateVideoStatus({ id: task.id })
+      const fresh = state.video.tasks.find(row => row.id === task.id)
+      if (fresh?.status === 'completed' && !fresh.localPath) await downloadVideo({ id: fresh.id })
+      return true
+    } catch (error) {
+      const fresh = state.video.tasks.find(row => row.id === task.id)
+      if (fresh) {
+        fresh.monitorAttempts = Math.min(20, (fresh.monitorAttempts ?? 0) + 1)
+        const delay = Math.min(15 * 60_000, 15_000 * (2 ** Math.min(fresh.monitorAttempts, 6)))
+        fresh.nextPollAt = new Date(Date.now() + delay).toISOString()
+        fresh.updatedAt = new Date().toISOString()
+        fresh.error = typeof error?.message === 'string' ? error.message.slice(0, 300) : 'automatic task check/download failed'
+        await save()
+      }
+      return false
+    }
+  }
   function enqueue(work) {
     const result = queue.then(async () => {
       await ready
@@ -740,7 +1127,9 @@ export function apply(ctx, config = {}) {
     })
   }
   const operations = { describe, connect, disconnect, listKeys, selectKeys, setGroup, previewModels, confirmModels, registerModels, unregisterModels, saveCostBinding, refresh,
-    imageConfig: describeImage, imageSave: saveImageConfig, imageModels: imageCatalogueFor }
+    imageConfig: describeImage, imageSave: saveImageConfig, imageModels: imageCatalogueFor,
+    siteSave: saveSite, videoConfig: describeVideo, videoSave: configureVideoKey, videoModelSave: saveVideoConfig,
+    videoModels: videoCatalogueFor, videoEstimate: estimateVideo, videoSubmit: submitVideo, videoStatus: updateVideoStatus, videoDownload: downloadVideo, videoClearCompleted: clearCompletedVideoTasks }
   function dispatch(method, params) {
     if (typeof method !== 'string' || !Object.hasOwn(operations, method)) return Promise.reject(fail('unknown_method', 'unknown NikoAPI operation'))
     if (params !== undefined && (params === null || typeof params !== 'object' || Array.isArray(params))) return Promise.reject(fail('bad_input', 'operation parameters must be an object'))
@@ -776,7 +1165,7 @@ export function apply(ctx, config = {}) {
       if (exec?.signal?.aborted) throw new Error('the image request was cancelled')
       buffers.push(image.base64 ? decodeImage(image) : await downloadImage(image.url, { origin }))
     }
-    const files = await saveImages(buffers, { dir, baseDir: exec?.cwd ?? process.cwd() })
+    const files = await saveImages(buffers, { dir: join(dir, '图片'), baseDir: exec?.cwd ?? process.cwd() })
     const price = quotedPerCall(catalogue.rows, model)
     return { content: [{ type: 'text', text: JSON.stringify({ model, price: price === null ? '按量' : `¥${price}`, files }) }] }
   }
@@ -784,23 +1173,33 @@ export function apply(ctx, config = {}) {
     scoped.effect(() => {
       if (disposed) return
       const installation = installImageTool({
-        loadDefineTool: async () => (await import('@deepseek-ai/dsh-tools')).defineTool,
+        loadDefineTool: async () => defineTool,
         createDefinition: defineTool => createImageToolDefinition(defineTool, executeImageTool),
         register: definition => scoped.tools.register(definition),
         isActive: () => !disposed,
         onFailure: (stage, error) => ctx.logger?.warn?.(imageToolFailureDiagnostic(stage, error)),
         onRegistered: () => ctx.logger?.info?.('nikoapi: the image tool is registered'),
       })
-      return () => installation.dispose()
-    }, 'nikoapi: image tool')
+      const videos = installVideoTools({
+        loadDefineTool: async () => defineTool,
+        createDefinitions: defineTool => createVideoToolDefinitions(defineTool, { estimate: args => enqueue(() => estimateVideo(args)), submit: (args, exec) => enqueue(() => submitVideo(args, exec)), status: args => enqueue(() => updateVideoStatus(args)), download: (args, exec) => enqueue(() => downloadVideo(args, exec)) }),
+        register: definition => scoped.tools.register(definition),
+        isActive: () => !disposed,
+        onFailure: error => ctx.logger?.warn?.(`nikoapi: video tool setup failed (${error?.name === 'TypeError' ? 'TypeError' : 'Error'})`),
+        onRegistered: () => ctx.logger?.info?.('nikoapi: video tools are registered'),
+      })
+      return () => { installation.dispose(); videos.dispose() }
+    }, 'nikoapi: image and video tools')
   })
   ctx.inject(['webServer'], web => {
     web.effect(() => web.webServer.register({ kind: 'prefix', path: '/nikoapi/api', handler: async (req, res) => {
       if (!isTrustedRequest(req, ctx.get('webStartup')?.trustedHosts ?? [])) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
       if (req.method !== 'POST') { res.writeHead(405, { allow: 'POST' }); res.end(); return }
       if (!String(headerOf(req.headers, 'content-type') ?? '').toLowerCase().startsWith('application/json')) return sendJson(res, 400, { ok: false, error: { code: 'bad_body', message: 'JSON content-type required' } })
-      let payload
-      try { payload = await readJsonBody(req) } catch { return sendJson(res, 400, { ok: false, error: { code: 'bad_body', message: 'request must be JSON under 256 KiB' } }) }
+      let parsed
+      try { parsed = await readJsonBody(req, MAX_VIDEO_BODY_BYTES) } catch { return sendJson(res, 400, { ok: false, error: { code: 'bad_body', message: 'request must be valid JSON within the size limit' } }) }
+      const payload = parsed.value
+      if (payload?.method !== 'videoSubmit' && parsed.bytes > MAX_BODY_BYTES) return sendJson(res, 413, { ok: false, error: { code: 'too_large', message: 'request exceeds 256 KiB' } })
       try { sendJson(res, 200, { ok: true, data: await dispatch(payload?.method, payload?.params) }) }
       catch (error) {
         const failure = safeFailure(error)
@@ -835,12 +1234,16 @@ export function apply(ctx, config = {}) {
     if (ns === providerNamespace()) scheduleCostSync()
   })
   ctx.effect(() => {
-    let lastTimer = Date.now(), timerPending = false
+    let lastTimer = Date.now(), timerPending = false, videoPending = false
     const timer = setInterval(() => {
+      if (!disposed && !videoPending) {
+        videoPending = true
+        void enqueue(() => monitorVideoTasks()).catch(() => {}).finally(() => { videoPending = false })
+      }
       if (disposed || timerPending || !meter || !state.confirmed.length || Date.now() - lastTimer < state.costBinding.refreshMinutes * 60_000) return
       timerPending = true; lastTimer = Date.now()
       void dispatch('refresh').catch(() => enqueue(() => syncCosts({ stale: true })).catch(() => {})).finally(() => { timerPending = false })
-    }, 30_000)
+    }, 15_000)
     timer.unref?.()
     return () => { disposed = true; clearInterval(timer); meterEpoch++; clearCalculators(); meter = null; meterConfig = null }
   }, 'nikoapi: refresh timer')
@@ -867,9 +1270,9 @@ function sendJson(res, status, data) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-length': Buffer.byteLength(body) })
   res.end(body)
 }
-async function readJsonBody(req) {
+async function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   const chunks = []; let size = 0
-  for await (const chunk of req) { size += chunk.length; if (size > MAX_BODY_BYTES) throw new Error('body too large'); chunks.push(chunk) }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  for await (const chunk of req) { size += chunk.length; if (size > maxBytes) throw new Error('body too large'); chunks.push(chunk) }
+  return { value: JSON.parse(Buffer.concat(chunks).toString('utf8')), bytes: size }
 }
 export { hasExpressionBilling }

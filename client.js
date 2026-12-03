@@ -41,13 +41,15 @@ window.__ModuleLoader__.load({
       costScope: '计算器只接管已确认且路由有效的精确模型；同步时保留手工价格，配置变更最迟在下次费率同步时识别。', costStatus: '当前状态',
       unbound: '未绑定', bound: '已绑定', boundPartial: '已绑定（部分模型费率未知）', paused: '联动已暂停', syncError: '同步失败',
       refreshCost: '手动刷新', saveSettings: '保存设置',
-      tabImage: '生图',
+      tabImage: '生成设置', siteOrigin: '站点地址', siteHint: '修改站点地址会继续使用已保存的管理令牌；仅在要更换令牌时才填写。', siteSaved: '连接设置已保存。', siteDefault: '默认值：{value}',
       imageKey: '生图 Key', imagePickKey: '选择一个 Key', imageNoKeys: '还没有 Key 目录：先连接管理令牌并在「Key 与分组」刷新。',
-      imageModel: '默认模型', imageDir: '默认输出目录', imageDirPlaceholder: '例如 D:\\NikoAPI',
-      imageRefresh: '刷新列表', imageSaved: '生图设置已保存', imageNoModels: '这个 Key 当前没有可用的生图模型。',
+      imageModel: '生图模型', imageDir: '默认输出目录', imageDirPlaceholder: '例如 D:\\NikoAPI', commonOutputHint: '图片与视频共用此目录，分别保存在「图片」和「视频」子文件夹。', videoElapsedLabel: '生成耗时', videoEstimateLabel: '预估费用', videoActualLabel: '上游实际扣费', videoAutoDownloaded: '已自动下载', videoActualUnavailable: '上游未提供实扣金额', videoCompleteReport: '视频已生成并自动下载：{model}；耗时 {elapsed} 秒；预估 {estimate}；{actual}。',
+      imageRefresh: '刷新列表', imageSaved: '生成设置已保存', imageNoModels: '这个 Key 当前没有可用的生图模型。',
       imageCacheAt: '模型列表读取于 {time}', imageNever: '尚未读取',
-      imageHint: '列表 = 该 Key 的全部模型 ∪ 站点生图模型（生图能力的排在前面），缓存 15 分钟；出图时可在对话里临时指定模型与目录。',
-      imagePerCall: '¥{price} / 次', imageMetered: '按量', imageDefault: '默认',
+      imageHint: '模型名与价格只显示一次；列表、默认模型和读取时间会持久缓存。仅首次读取或手动刷新访问站点。生图与视频共用默认输出目录。',
+      imagePerCall: '¥{price} / 次', imageMetered: '价格未知', imageDefault: '设为默认',
+      videoSettings: '视频模型设置', videoKey: '视频 Key', videoModel: '默认视频模型', videoNoModels: '这个 Key 当前没有可用的视频模型。', videoRefresh: '刷新视频模型', videoHint: '视频模型与生图模型使用独立 Key；视频生成通过对话工具调用。', videoMode: '参考图方式', videoNone: '纯文本', videoStartEnd: '首帧 / 尾帧', videoRefs: '参考图（1–3 张）', videoPrompt: '视频描述', videoPromptHint: '描述视频内容；参考图会上传至当前站点。', videoSeconds: '时长（秒）', videoResolution: '分辨率', videoAspect: '画幅', videoLandscape: '横屏', videoPortrait: '竖屏', videoFiles: '选择参考图片', videoGenerate: '提交生成（可能产生费用）', videoTaskRefresh: '刷新任务', videoUnknownPrice: '价格未知', videoTasks: '任务记录', videoQueued: '排队中', videoInProgress: '生成中', videoCompleted: '已完成', videoFailed: '失败', videoUnknown: '结果未知（请勿自动重试）', videoDownload: '下载到视频目录', videoNoTasks: '暂无视频任务。', videoTaskId: '任务 ID', videoCreated: '提交于', videoProgress: '进度 {value}%', videoModeHint: '首尾帧支持 4/6 秒；参考图模式固定 8 秒。参考图会压缩到最长边 2048 px、每张不超过 1.5 MiB。', videoAutoDownload: '生成完成后自动下载到默认目录下的「视频」文件夹。', videoSubmitted: '视频任务已提交；可在下方查看进度。', videoImageCount: '此模式最多选择 {count} 张图片。', videoImagesReady: '已压缩 {count} 张参考图。', videoImageFailed: '参考图处理失败。', videoClearCompleted: '清理已结束任务', videoClearConfirmTitle: '确认清理已结束任务？', videoClearConfirmBody: '将仅移除已完成或失败的视频任务记录（{count} 条）；未完成及结果未知的任务会保留，已下载的视频文件不会删除。', videoClearConfirmAction: '确认清理', videoCleared: '已清理 {count} 条已结束任务记录。',
+      imageModelsCached: '已恢复缓存的模型列表；不会自动重新读取。',
       versionMismatch: '插件正在更新，请重启 DSH 并刷新页面后重试。',
     }
     const en = {
@@ -85,13 +87,15 @@ window.__ModuleLoader__.load({
       costScope: 'Calculators cover confirmed models on exact routes; manual prices are preserved at sync checks and detected no later than the next rate sync.', costStatus: 'Current status',
       unbound: 'Not linked', bound: 'Linked', boundPartial: 'Linked (some rates are unknown)', paused: 'Link paused', syncError: 'Sync failed',
       refreshCost: 'Refresh now', saveSettings: 'Save settings',
-      tabImage: 'Image',
+      tabImage: 'Generation settings', siteOrigin: 'Site address', siteHint: 'Changing the site address reuses the saved management token; enter a token only when you want to replace it.', siteSaved: 'Connection settings saved.', siteDefault: 'Default: {value}',
       imageKey: 'Image key', imagePickKey: 'Pick a key', imageNoKeys: 'No key directory yet: connect a management token and refresh under "Keys and groups".',
-      imageModel: 'Default model', imageDir: 'Default output folder', imageDirPlaceholder: 'e.g. D:\\NikoAPI',
-      imageRefresh: 'Refresh list', imageSaved: 'Image settings saved', imageNoModels: 'This key exposes no image model right now.',
+      imageModel: 'Image models', imageDir: 'Default output folder', imageDirPlaceholder: 'e.g. D:\\NikoAPI', commonOutputHint: 'Images and videos share this folder, saved under separate Images and Videos subfolders.', videoElapsedLabel: 'Generation time', videoEstimateLabel: 'Estimated cost', videoActualLabel: 'Upstream actual charge', videoAutoDownloaded: 'Downloaded automatically', videoActualUnavailable: 'The site did not provide an actual charge', videoCompleteReport: 'Video generated and downloaded: {model}; elapsed {elapsed}s; estimate {estimate}; {actual}.',
+      imageRefresh: 'Refresh list', imageSaved: 'Generation settings saved', imageNoModels: 'This key exposes no image model right now.',
       imageCacheAt: 'Model list read at {time}', imageNever: 'not read yet',
-      imageHint: 'The list is every model of this key plus the site image models (image-capable first), cached 15 minutes; a call may override model and folder.',
-      imagePerCall: '¥{price} / image', imageMetered: 'Metered', imageDefault: 'Default',
+      imageHint: 'Model names and prices appear only once; the list, default model, and read time are cached. The site is contacted only on first load or manual refresh. Image and video share the output folder.',
+      imagePerCall: '¥{price} / image', imageMetered: 'Price unknown', imageDefault: 'Set as default',
+      videoSettings: 'Video model settings', videoKey: 'Video key', videoModel: 'Default video model', videoNoModels: 'This key exposes no video model right now.', videoRefresh: 'Refresh video models', videoHint: 'Video uses a separate Key from image generation; submit video generation through the conversation tool.', videoMode: 'Reference mode', videoNone: 'Text only', videoStartEnd: 'Start / end frame', videoRefs: 'Reference images (1–3)', videoPrompt: 'Video prompt', videoPromptHint: 'Describe the clip; reference images are uploaded to the current site.', videoSeconds: 'Duration (seconds)', videoResolution: 'Resolution', videoAspect: 'Aspect', videoLandscape: 'Landscape', videoPortrait: 'Portrait', videoFiles: 'Choose reference images', videoGenerate: 'Submit generation (may incur charges)', videoTaskRefresh: 'Refresh tasks', videoUnknownPrice: 'Price unknown', videoTasks: 'Tasks', videoQueued: 'Queued', videoInProgress: 'Generating', videoCompleted: 'Completed', videoFailed: 'Failed', videoUnknown: 'Outcome unknown (do not auto-retry)', videoDownload: 'Download to Videos folder', videoNoTasks: 'No video tasks yet.', videoTaskId: 'Task ID', videoCreated: 'Submitted', videoProgress: 'Progress {value}%', videoModeHint: 'Start/end frames support 4/6 seconds; reference-image mode is fixed at 8 seconds. Images are reduced to a 2048 px longest edge and 1.5 MiB each.', videoAutoDownload: 'Completed clips are downloaded to the Videos folder under the default output directory.', videoSubmitted: 'Video task submitted. Track progress below.', videoImageCount: 'This mode accepts at most {count} images.', videoImagesReady: 'Compressed {count} reference images.', videoImageFailed: 'Reference image processing failed.', videoClearCompleted: 'Clear terminal tasks', videoClearConfirmTitle: 'Clear terminal video tasks?', videoClearConfirmBody: 'Only completed or failed task records ({count}) will be removed. Active and unknown-outcome tasks stay; downloaded video files will not be deleted.', videoClearConfirmAction: 'Clear completed', videoCleared: 'Cleared {count} completed task records.',
+      imageModelsCached: 'Restored the cached model list; it will not be refreshed automatically.',
       versionMismatch: 'Plugin update in progress. Restart DSH and refresh this page.',
     }
     let translate = (key, values = {}) => {
@@ -110,10 +114,10 @@ window.__ModuleLoader__.load({
 .nk-btn{min-width:0;min-height:44px;padding:8px 14px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:inherit;overflow-wrap:anywhere}.nk-btn:hover:not(:disabled),.nk-tab:hover{background:var(--dsw-alias-interactive-bg-hover)}.nk-btn[data-primary=true]{background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-on-color);border-color:transparent}
 .nk-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;border-top:1px solid var(--dsw-alias-border-l1);padding-top:12px;min-width:0}.nk-foot .nk-btn{max-width:100%}
 .nk-list{display:flex;flex-direction:column;gap:8px;min-width:0;max-height:440px;overflow:auto;padding:2px}.nk-key{display:flex;flex:0 0 auto;align-items:flex-start;gap:8px;border:1px solid var(--dsw-alias-border-l2);border-radius:10px;padding:12px;min-width:0}.nk-key[data-selected=true]{border-color:var(--dsw-alias-brand-primary)}.nk-key-body{flex:1;min-width:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:8px 12px}.nk-key-body>.nk-row{grid-column:1/-1}.nk-key-body>.nk-note{align-self:center}.nk-key-body>.nk-picker{grid-column:2}
-.nk-check{display:inline-flex;align-items:center;gap:6px;min-height:44px;min-width:44px;flex:none;cursor:pointer}.nk-check input{width:18px;height:18px;margin:0;accent-color:var(--dsw-alias-brand-primary)}.nk-key>.nk-check{justify-content:center;min-width:32px}.nk-check-text{overflow-wrap:anywhere;min-width:0}.nk-model{display:flex;align-items:flex-start;gap:8px;padding:8px 0;border-top:1px solid var(--dsw-alias-border-l1);min-width:0}.nk-model .nk-check{align-items:flex-start;width:100%}.nk-model .nk-check input{margin-top:3px;flex:none}.nk-model-body{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
+.nk-check{display:inline-flex;align-items:center;gap:6px;min-height:44px;min-width:44px;flex:none;cursor:pointer}.nk-check input{width:18px;height:18px;margin:0;accent-color:var(--dsw-alias-brand-primary)}.nk-key>.nk-check{justify-content:center;min-width:32px}.nk-check-text{overflow-wrap:anywhere;min-width:0}.nk-model{display:flex;align-items:flex-start;gap:8px;padding:8px 0;border-top:1px solid var(--dsw-alias-border-l1);min-width:0}.nk-model .nk-check{align-items:flex-start;width:100%}.nk-model .nk-check input{margin-top:3px;flex:none}.nk-model-body{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}.nk-catalogue-row{display:flex;align-items:center;gap:12px;min-width:0;flex-wrap:nowrap;padding:10px 8px;border-bottom:1px solid var(--dsw-alias-border-l1)}.nk-catalogue-name{flex:1;min-width:0;color:var(--dsw-alias-label-primary);font-weight:600;overflow-wrap:anywhere}.nk-catalogue-price{flex:none;min-width:110px;text-align:right;color:var(--dsw-alias-label-tertiary);font-size:13px;white-space:nowrap}.nk-model-picker{position:relative;min-width:0;width:100%}.nk-model-picker-trigger{display:flex;align-items:center;gap:12px;text-align:left;cursor:pointer}.nk-model-picker-trigger>.nk-catalogue-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.nk-picker-chevron{color:var(--dsw-alias-label-tertiary);margin-left:2px}.nk-model-picker-menu{position:absolute;z-index:20;top:calc(100% + 4px);left:0;right:0;max-height:280px;overflow:auto;background:var(--dsw-alias-surface-primary,#fff);border:1px solid var(--dsw-alias-border-l1);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.16);padding:4px}.nk-model-picker-option{display:flex;align-items:center;gap:12px;width:100%;min-height:44px;padding:9px 10px;border:0;border-bottom:1px solid var(--dsw-alias-border-l1);background:transparent;text-align:left;cursor:pointer}.nk-model-picker-option:last-child{border-bottom:0}.nk-model-picker-option:hover,.nk-model-picker-option[aria-selected=true]{background:var(--dsw-alias-surface-secondary,#f3f4f6)}.nk-model-picker-empty{padding:12px}
 .nk-badge{flex:none;border-radius:6px;padding:2px 7px;font-size:12px;line-height:20px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-interactive-bg-hover)}.nk-ok{color:var(--dsw-alias-state-success-primary)}.nk-warn{color:var(--dsw-alias-state-warning-primary)}.nk-error{color:var(--dsw-alias-state-error-primary);overflow-wrap:anywhere;font-size:13px;line-height:1.6}.nk-success{color:var(--dsw-alias-label-primary);overflow-wrap:anywhere;font-size:13px}
 .nk-picker{display:flex;flex-direction:column;gap:6px;min-width:0;width:100%}.nk-group-trigger{display:flex;align-items:center;gap:8px;justify-content:space-between;text-align:left;width:100%;border:1px solid var(--dsw-alias-border-l2)}.nk-group-label{min-width:0;overflow-wrap:anywhere;flex:1}.nk-group-panel{border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:6px;background:var(--dsw-alias-bg-layer-2);box-shadow:var(--dsw-elevation-prominent);min-width:0}.nk-group-options{display:flex;flex-direction:column;max-height:250px;overflow-y:auto;min-width:0;overscroll-behavior:contain}.nk-group-option{display:flex;gap:10px;align-items:flex-start;width:100%;min-height:64px;padding:12px 10px;border:0;border-radius:7px;text-align:left;background:transparent;color:inherit}.nk-group-option:hover,.nk-group-option[aria-selected=true]{background:var(--dsw-alias-interactive-bg-hover)}.nk-group-copy{flex:1;min-width:0}.nk-group-name{display:block;font-weight:500;overflow-wrap:anywhere;line-height:22px}.nk-group-desc{display:block;font-size:13px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;white-space:pre-wrap;line-height:20px}.nk-ratio{display:inline-flex;align-items:center;justify-content:center;flex:none;align-self:flex-start;padding:0 7px;line-height:20px;border:1px solid var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary);border-radius:999px;font-size:12px;white-space:nowrap}.nk-group-options .nk-ratio{margin-top:2px}
-@container (max-width:480px){.nk-list{gap:10px}.nk-key{gap:8px;padding:10px}.nk-key-body{display:flex;flex-direction:column;gap:10px}.nk-group-trigger{min-height:44px}}
+.nk-modal-backdrop{position:fixed;inset:0;z-index:1000;display:grid;place-items:center;padding:20px;background:rgba(0,0,0,.45)}.nk-modal{width:min(480px,100%);padding:20px;border-radius:12px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1,#fff);box-shadow:0 16px 48px rgba(0,0,0,.28)}.nk-modal-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:18px}@container (max-width:480px){.nk-list{gap:10px}.nk-key{gap:8px;padding:10px}.nk-key-body{display:flex;flex-direction:column;gap:10px}.nk-group-trigger{min-height:44px}}
 @container (max-width:360px){.nk-foot{align-items:stretch}.nk-foot>.nk-btn{width:100%}.nk-key{padding:8px;gap:8px}.nk-card{padding:10px}.nk-key .nk-grow{flex-basis:130px}.nk-key-body{gap:10px}}
 `
     async function call(method, params = {}, signal) {
@@ -257,8 +261,8 @@ window.__ModuleLoader__.load({
           : h('div', { role: 'tabpanel', className: 'nk-stack' }, tab === 'keys'
             ? h(KeysTab, { info, busy, run, setInfo, setNotice, onPreview: preview, invalidate: () => setModelSnapshot(null) })
             : tab === 'models' ? h(ModelsTab, { info, busy, run, setInfo, setNotice, snapshot: modelSnapshot, setSnapshot: setModelSnapshot })
-              : tab === 'image' ? h(ImageTab, { info, busy, run, setInfo, setNotice })
-                : h(CostTab, { info, busy, run, setInfo, setNotice })),
+              : tab === 'cost' ? h(CostTab, { info, busy, run, setInfo, setNotice })
+                : h(GenerationTab, { info, busy, run, setInfo, setNotice })),
       )
     }
     function ImageTab({ info, busy, run, setInfo, setNotice }) {
@@ -281,9 +285,9 @@ window.__ModuleLoader__.load({
         if (result) setNotice(t('imageSaved'))
         return result
       }
-      const loadModels = async () => {
+      const loadModels = async (force = false) => {
         const result = await run(async () => {
-          const data = await call('imageModels', { force: true })
+          const data = await call('imageModels', { force })
           setRows(data.rows ?? []); setAt(data.at ?? null)
           if (data.model) setModel(data.model)
           return data
@@ -291,6 +295,7 @@ window.__ModuleLoader__.load({
         if (result && (result.rows ?? []).length === 0) setNotice(t('imageNoModels'))
         return result
       }
+      React.useEffect(() => { if (image.keyId && rows.length === 0 && image.at == null) void loadModels(false) }, [image.keyId, image.at])
       const keys = image.keys ?? []
       const when = at ? new Date(at).toLocaleTimeString() : t('imageNever')
       return h('div', { className: 'nk-stack' },
@@ -308,8 +313,8 @@ window.__ModuleLoader__.load({
             h('div', { className: 'nk-grow' }, h('div', { className: 'nk-strong' }, t('imageModel')),
               h('select', { className: 'nk-input', value: model, disabled: busy || !image.keyId, 'aria-label': t('imageModel'), onChange: event => { setModel(event.target.value); void persist({ model: event.target.value }) } },
                 h('option', { value: '' }, t('imageNever')),
-                rows.map(row => h('option', { key: row.id, value: row.id }, row.id)))),
-            btn(t('imageRefresh'), { disabled: busy || !image.keyId, onClick: () => { void loadModels() } })),
+                rows.map(row => h('option', { key: row.id, value: row.id }, `${row.name || row.id} · ${row.perCall === null || row.perCall === undefined ? t('imageMetered') : t('imagePerCall', { price: String(row.perCall) })}`)))),
+            btn(t('imageRefresh'), { disabled: busy || !image.keyId, onClick: () => { void loadModels(true) } })),
           h('div', { className: 'nk-note' }, `${t('imageCacheAt', { time: when })} · ${t('imageHint')}`)),
         h('div', { className: 'nk-card' },
           h('div', { className: 'nk-strong' }, t('imageDir')),
@@ -319,11 +324,229 @@ window.__ModuleLoader__.load({
         rows.length === 0
           ? h('div', { className: 'nk-muted' }, image.keyId ? t('imageNoModels') : t('imagePickKey'))
           : h('div', { className: 'nk-list' }, rows.map(row => h('div', { key: row.id, className: 'nk-row', 'data-image-model': row.id },
-            h('div', { className: 'nk-grow' }, h('div', { className: 'nk-strong' }, row.id)),
+            h('div', { className: 'nk-grow' }, h('div', { className: 'nk-strong' }, row.name || row.id)),
             h('span', { className: 'nk-note' }, row.perCall === null || row.perCall === undefined ? t('imageMetered') : t('imagePerCall', { price: String(row.perCall) })),
             model === row.id
               ? h('span', { className: 'nk-note' }, t('imageDefault'))
               : btn(t('imageDefault'), { disabled: busy, onClick: () => { setModel(row.id); void persist({ model: row.id }) } })))),
+      )
+    }
+    function ModelPicker({ rows, value, onChange, priceLabel, emptyLabel, disabled, label }) {
+      const [open, setOpen] = React.useState(false)
+      const selected = rows.find(row => row.id === value)
+      return h('div', { className: 'nk-model-picker', 'data-model-picker': label },
+        h('button', { type: 'button', className: 'nk-input nk-model-picker-trigger', disabled, 'aria-label': label, 'aria-haspopup': 'listbox', 'aria-expanded': open, onClick: () => setOpen(previous => !previous) },
+          h('span', { className: selected ? 'nk-catalogue-name' : 'nk-muted' }, selected ? (selected.name || selected.id) : emptyLabel),
+          selected ? h('span', { className: 'nk-catalogue-price', title: selected.priceDetail || priceLabel(selected) }, priceLabel(selected)) : null,
+          h('span', { className: 'nk-picker-chevron', 'aria-hidden': true }, open ? '▴' : '▾')),
+        open ? h('div', { className: 'nk-model-picker-menu', role: 'listbox', 'aria-label': label }, rows.length ? rows.map(row => h('button', { key: row.id, type: 'button', role: 'option', 'aria-selected': row.id === value, className: 'nk-model-picker-option', onClick: () => { onChange(row.id); setOpen(false) } },
+          h('span', { className: 'nk-catalogue-name' }, row.name || row.id), h('span', { className: 'nk-catalogue-price', title: row.priceDetail || priceLabel(row) }, priceLabel(row)))) : h('div', { className: 'nk-muted nk-model-picker-empty' }, emptyLabel)) : null)
+    }
+    function GenerationTab({ info, busy, run, setInfo, setNotice }) {
+      const image = info.image ?? {}, video = info.video ?? {}, keys = image.keys ?? []
+      const [imageKey, setImageKey] = React.useState(String(image.keyId ?? ''))
+      const [imageRows, setImageRows] = React.useState(image.models ?? [])
+      const [imageAt, setImageAt] = React.useState(image.at ?? null)
+      const [outputDir, setOutputDir] = React.useState(image.dir ?? '')
+      const [videoKey, setVideoKey] = React.useState(String(video.keyId ?? ''))
+      const [videoRows, setVideoRows] = React.useState(video.models ?? [])
+      const [videoAt, setVideoAt] = React.useState(video.at ?? null)
+      const [clearCompletedOpen, setClearCompletedOpen] = React.useState(false)
+      const reportedDownloads = React.useRef(new Set((video.tasks ?? []).filter(task => task.localPath).map(task => task.id)))
+      React.useEffect(() => { setImageKey(String(image.keyId ?? '')); setImageRows(image.models ?? []); setImageAt(image.at ?? null); setOutputDir(image.dir ?? '') }, [image.keyId, image.models, image.at, image.dir])
+      React.useEffect(() => { setVideoKey(String(video.keyId ?? '')); setVideoRows(video.models ?? []); setVideoAt(video.at ?? null) }, [video.keyId, video.models, video.at])
+      const update = (method, args, success = true) => run(async () => { const result = await call(method, args); setInfo(await call('describe')); if (success) setNotice(t('imageSaved')); return result })
+      const loadImage = (force = false) => run(async () => { const value = await call('imageModels', { force }); setImageRows(value.rows ?? []); setImageAt(value.at ?? null); setInfo(await call('describe')); return value })
+      const loadVideo = (force = false) => run(async () => { const value = await call('videoModels', { force }); setVideoRows(value.rows ?? []); setVideoAt(value.at ?? null); setInfo(await call('describe')); return value })
+      React.useEffect(() => { if (image.keyId && image.at == null) void loadImage(false) }, [image.keyId, image.at])
+      React.useEffect(() => { if (video.keyId && video.at == null) void loadVideo(false) }, [video.keyId, video.at])
+      const time = value => value ? new Date(value).toLocaleString() : t('imageNever')
+      React.useEffect(() => {
+        const timer = setInterval(() => {
+          void call('describe').then(next => {
+            const completed = (next.video?.tasks ?? []).find(task => task.localPath && task.downloadedAt && !reportedDownloads.current.has(task.id))
+            if (completed) {
+              reportedDownloads.current.add(completed.id)
+              const elapsed = completed.elapsedMs == null ? '未知' : String(Math.round(completed.elapsedMs / 1000))
+              const actual = completed.actualCost ? `${completed.actualCost.currency} ${completed.actualCost.amount}` : t('videoActualUnavailable')
+              setNotice(t('videoCompleteReport', { model: completed.model, elapsed,
+                estimate: completed.estimatedCost?.label ?? t('videoUnknownPrice'), actual }))
+            }
+            setInfo(next)
+          }).catch(() => {})
+        }, 15_000)
+        return () => clearInterval(timer)
+      }, [])
+      const selector = (value, setter, label) => h('select', { className: 'nk-input', value, disabled: busy, 'aria-label': t(label), onChange: event => setter(event.target.value) }, h('option', { value: '' }, t('imagePickKey')), keys.map(key => h('option', { key: key.id, value: String(key.id) }, `${key.id} · ${key.name || key.id}`)))
+      const modelPicker = (rows, selected, price, choose, label, emptyLabel) => h(ModelPicker, { rows, value: selected, onChange: choose, priceLabel: price, emptyLabel, disabled: busy || rows.length === 0, label })
+      const imageCard = h('div', { className: 'nk-card nk-stack' }, h('div', { className: 'nk-strong' }, t('imageKey')),
+        h('div', { className: 'nk-row' }, h('div', { className: 'nk-grow' }, selector(imageKey, setImageKey, 'imageKey')), btn(t('saveSettings'), { disabled: busy || !imageKey, onClick: () => void update('imageSave', { keyId: Number(imageKey) }).then(value => { if (value) void loadImage(false) }) })),
+        h('div', { className: 'nk-row' }, h('div', { className: 'nk-strong nk-grow' }, t('imageModel')), btn(t('imageRefresh'), { disabled: busy || !image.keyId, onClick: () => void loadImage(true) })),
+        h('div', { className: 'nk-note' }, t('imageCacheAt', { time: time(imageAt) })),
+        modelPicker(imageRows, image.model, item => item.perCall == null ? t('imageMetered') : t('imagePerCall', { price: String(item.perCall) }), value => void update('imageSave', { model: value }), t('imageModel'), t('imageNoModels')))
+      const videoCard = h('div', { className: 'nk-card nk-stack' }, h('div', { className: 'nk-strong' }, t('videoSettings')),
+        h('div', { className: 'nk-row' }, h('div', { className: 'nk-grow' }, selector(videoKey, setVideoKey, 'videoKey')), btn(t('saveSettings'), { disabled: busy || !videoKey, onClick: () => void update('videoSave', { keyId: Number(videoKey) }) })),
+        h('div', { className: 'nk-row' }, h('div', { className: 'nk-strong nk-grow' }, t('videoModel')), btn(t('videoRefresh'), { disabled: busy || !video.keyId, onClick: () => void loadVideo(true) })),
+        h('div', { className: 'nk-note' }, t('imageCacheAt', { time: time(videoAt) }), ' · ', t('videoHint')),
+        modelPicker(videoRows, video.model, item => item.priceLabel || (item.price == null ? t('videoUnknownPrice') : String(item.price)), value => void update('videoModelSave', { model: value }), t('videoModel'), t('videoNoModels')))
+      const commonOutputCard = h('div', { className: 'nk-card nk-stack' }, h('div', { className: 'nk-strong' }, t('imageDir')),
+        h('div', { className: 'nk-row' }, h('input', { className: 'nk-input nk-grow', value: outputDir, placeholder: t('imageDirPlaceholder'), disabled: busy, 'aria-label': t('imageDir'), onChange: event => setOutputDir(event.target.value) }), btn(t('saveSettings'), { disabled: busy, onClick: () => void update('imageSave', { dir: outputDir }) })),
+        h('div', { className: 'nk-note' }, t('commonOutputHint')))
+      const taskRows = (video.tasks ?? []).slice(0, 30)
+      const terminalCount = taskRows.filter(task => ['completed', 'failed'].includes(task.status)).length
+      const taskHistory = h('div', { className: 'nk-card nk-stack' },
+        h('div', { className: 'nk-row' }, h('div', { className: 'nk-strong nk-grow' }, t('videoTasks')),
+          btn(t('videoClearCompleted'), { disabled: busy || terminalCount === 0, onClick: () => setClearCompletedOpen(true) })),
+        taskRows.length ? taskRows.map(task => h('div', { className: 'nk-task nk-stack', key: task.id },
+          h('div', { className: 'nk-row' }, h('span', { className: 'nk-grow' }, `${task.model} · ${{ queued: t('videoQueued'), in_progress: t('videoInProgress'), completed: t('videoCompleted'), failed: t('videoFailed'), unknown: t('videoUnknown') }[task.status] ?? task.status}`), task.localPath ? h('span', { className: 'nk-muted' }, t('videoAutoDownloaded')) : null),
+          h('div', { className: 'nk-note' }, `${t('videoEstimateLabel')}: ${task.estimatedCost?.label ?? t('videoUnknownPrice')}`),
+          task.elapsedMs != null ? h('div', { className: 'nk-note' }, `${t('videoElapsedLabel')}: ${Math.round(task.elapsedMs / 1000)} s`) : null,
+          task.actualCost ? h('div', { className: 'nk-note' }, `${t('videoActualLabel')}: ${task.actualCost.currency} ${task.actualCost.amount}`) : null,
+          task.error ? h('div', { className: 'nk-note' }, task.error) : null,
+          task.localPath ? h('div', { className: 'nk-muted' }, task.localPath) : null)) : h('div', { className: 'nk-muted' }, t('videoNoTasks')))
+      const clearDialog = clearCompletedOpen ? h('div', { className: 'nk-modal-backdrop', onMouseDown: event => { if (event.target === event.currentTarget) setClearCompletedOpen(false) } },
+        h('div', { className: 'nk-modal', role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': 'nk-clear-completed-title', 'aria-describedby': 'nk-clear-completed-description',
+          onKeyDown: event => { if (event.key === 'Escape') setClearCompletedOpen(false) } },
+          h('div', { className: 'nk-strong', id: 'nk-clear-completed-title' }, t('videoClearConfirmTitle')),
+          h('div', { className: 'nk-muted', id: 'nk-clear-completed-description' }, t('videoClearConfirmBody', { count: terminalCount })),
+          h('div', { className: 'nk-modal-actions' },
+            btn(t('cancel'), { disabled: busy, onClick: () => setClearCompletedOpen(false) }),
+            btn(t('videoClearConfirmAction'), { 'data-primary': true, disabled: busy || terminalCount === 0, autoFocus: true, onClick: () => void run(async () => {
+              const result = await call('videoClearCompleted')
+              setInfo(await call('describe'))
+              setClearCompletedOpen(false)
+              setNotice(t('videoCleared', { count: result.removed }))
+              return result
+            }) })))) : null
+      return h('div', { className: 'nk-stack' }, commonOutputCard, imageCard, videoCard, taskHistory, clearDialog)
+    }
+    function compressReference(file) {
+      return new Promise(async (resolve, reject) => {
+        try {
+          if (!file?.type?.startsWith('image/')) throw new Error('Select an image file.')
+          const bitmap = await createImageBitmap(file)
+          const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height))
+          const canvas = document.createElement('canvas')
+          canvas.width = Math.max(1, Math.round(bitmap.width * scale)); canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+          const context = canvas.getContext('2d')
+          if (!context) throw new Error('Image compression is unavailable in this browser.')
+          context.drawImage(bitmap, 0, 0, canvas.width, canvas.height); bitmap.close?.()
+          let quality = 0.88, dataUrl = ''
+          for (let attempt = 0; attempt < 8; attempt++) {
+            const blob = await new Promise(done => canvas.toBlob(done, 'image/jpeg', quality))
+            if (!blob) throw new Error('The selected image could not be compressed.')
+            if (blob.size <= 1_572_864) { dataUrl = await new Promise((done, fail) => { const reader = new FileReader(); reader.onload = () => done(reader.result); reader.onerror = () => fail(new Error('Image read failed.')); reader.readAsDataURL(blob) }); break }
+            if (quality > 0.45) quality -= 0.12
+            else { canvas.width = Math.max(1, Math.round(canvas.width * 0.82)); canvas.height = Math.max(1, Math.round(canvas.height * 0.82)); quality = 0.82 }
+          }
+          if (!dataUrl) throw new Error('Image is still larger than 1.5 MiB after compression.')
+          resolve(dataUrl)
+        } catch (error) { reject(error) }
+      })
+    }
+    function VideoTab({ info, busy, run, setInfo, setNotice }) {
+      const video = info.video ?? {}
+      const keys = info.image?.keys ?? []
+      const [keyId, setKeyId] = React.useState(() => video.keyId ?? '')
+      const [model, setModel] = React.useState(() => video.model ?? '')
+      const [rows, setRows] = React.useState(() => video.models ?? [])
+      const [at, setAt] = React.useState(() => video.at ?? null)
+      const [mode, setMode] = React.useState('none')
+      const [images, setImages] = React.useState([])
+      const [prompt, setPrompt] = React.useState('')
+      const [seconds, setSeconds] = React.useState('8')
+      const [resolution, setResolution] = React.useState('720p')
+      const [aspect, setAspect] = React.useState('landscape')
+      const [uploading, setUploading] = React.useState(false)
+      const busyRef = React.useRef(false)
+      const nextPoll = React.useRef(new Map())
+      React.useEffect(() => { setKeyId(video.keyId ?? ''); setModel(video.model ?? ''); setRows(video.models ?? []); setAt(video.at ?? null) }, [video.keyId, video.model, video.models, video.at])
+      const loadModels = async (force = false) => run(async () => {
+        const data = await call('videoModels', { force }); setRows(data.rows ?? []); setAt(data.at ?? null); if (data.model) setModel(data.model); setInfo(await call('describe')); return data
+      })
+      React.useEffect(() => { if (video.keyId && !video.at) void loadModels(false) }, [video.keyId, video.at])
+      const saveKey = async () => {
+        const result = await run(async () => { await call('videoSave', { keyId: Number(keyId) }); setInfo(await call('describe')); return true })
+        if (result) setNotice(t('saved'))
+      }
+      const saveModel = async value => {
+        setModel(value)
+        await run(async () => { await call('videoModelSave', { model: value }); setInfo(await call('describe')) })
+      }
+      const chooseImages = async event => {
+        const files = [...(event.target.files ?? [])]
+        event.target.value = ''
+        const maximum = mode === 'start_end' ? 2 : mode === 'references' ? 3 : 0
+        if (files.length > maximum) { setNotice(t('videoImageCount', { count: maximum })); return }
+        setUploading(true)
+        try { const data = await Promise.all(files.map(compressReference)); setImages(data); setNotice(t('videoImagesReady', { count: data.length })) }
+        catch (error) { setImages([]); setNotice(error?.message || t('videoImageFailed')) }
+        finally { setUploading(false) }
+      }
+      React.useEffect(() => {
+        const timer = setInterval(async () => {
+          if (busyRef.current || busy) return
+          const tasks = (video.tasks ?? []).filter(task => task.upstreamId && ['queued', 'in_progress'].includes(task.status))
+          const now = Date.now()
+          const task = tasks.find(row => (nextPoll.current.get(row.id) ?? 0) <= now)
+          if (!task) return
+          busyRef.current = true; nextPoll.current.set(task.id, now + 6000)
+          try {
+            await call('videoStatus', { id: task.id })
+            const latest = await call('describe')
+            const finished = latest.video?.tasks?.find(row => row.id === task.id)
+            if (finished?.status === 'completed' && !finished.localPath) await call('videoDownload', { id: task.id })
+            setInfo(await call('describe'))
+          } catch {} finally { busyRef.current = false }
+        }, 3000)
+        return () => clearInterval(timer)
+      }, [video.tasks, busy, setInfo])
+      const submit = async () => {
+        const result = await run(async () => {
+          const task = await call('videoSubmit', { model, prompt, seconds: Number(seconds), aspect, resolution, referenceMode: mode, referenceImages: images })
+          setInfo(await call('describe'))
+          return task
+        })
+        if (result) { setPrompt(''); setImages([]); setNotice(result.submissionUnknown ? t('videoUnknown') : t('videoSubmitted')) }
+      }
+      const refreshTasks = async () => run(async () => {
+        for (const task of video.tasks ?? []) if (task.upstreamId && ['queued', 'in_progress'].includes(task.status)) await call('videoStatus', { id: task.id })
+        setInfo(await call('describe'))
+      })
+      const saveResult = async task => run(async () => { await call('videoDownload', { id: task.id }); setInfo(await call('describe')) })
+      const statusText = task => ({ queued: t('videoQueued'), in_progress: t('videoInProgress'), completed: t('videoCompleted'), failed: t('videoFailed'), unknown: t('videoUnknown') }[task.status] ?? task.status)
+      const modelLabel = row => `${row.name || row.id} · ${row.price == null ? t('videoUnknownPrice') : String(row.price)}`
+      return h('div', { className: 'nk-stack' },
+        h('div', { className: 'nk-card nk-stack' },
+          h('div', { className: 'nk-strong' }, t('videoKey')),
+          h('div', { className: 'nk-row' }, h('div', { className: 'nk-grow' }, h('select', { className: 'nk-input', value: keyId, disabled: busy, 'aria-label': t('videoKey'), onChange: event => setKeyId(event.target.value) },
+            h('option', { value: '' }, t('imagePickKey')), keys.map(key => h('option', { key: key.id, value: key.id }, `${key.id} · ${key.name || key.id}`)))),
+            btn(t('saveSettings'), { disabled: busy || !keyId, onClick: () => void saveKey() })),
+          h('div', { className: 'nk-row' }, h('div', { className: 'nk-grow' }, h('div', { className: 'nk-strong' }, t('videoModel')),
+            h('select', { className: 'nk-input', value: model, disabled: busy || !video.keyId, 'aria-label': t('videoModel'), onChange: event => void saveModel(event.target.value) },
+              h('option', { value: '' }, t('imageNever')), rows.map(row => h('option', { key: row.id, value: row.id }, modelLabel(row))))),
+            btn(t('imageRefresh'), { disabled: busy || !video.keyId, onClick: () => { void loadModels(true) } })),
+          h('div', { className: 'nk-note' }, `${t('imageCacheAt', { time: at ? new Date(at).toLocaleString() : t('imageNever') })} · ${t('videoUnknownPrice')}`)),
+        h('div', { className: 'nk-card nk-stack' },
+          h('label', { className: 'nk-strong' }, t('videoPrompt'), h('textarea', { className: 'nk-input', rows: 4, maxLength: 4000, value: prompt, disabled: busy, placeholder: t('videoPromptHint'), onChange: event => setPrompt(event.target.value) })),
+          h('div', { className: 'nk-row' }, h('label', { className: 'nk-grow' }, t('videoMode'), h('select', { className: 'nk-input', value: mode, disabled: busy, onChange: event => { setMode(event.target.value); setImages([]); setSeconds(event.target.value === 'references' ? '8' : '8') } },
+            h('option', { value: 'none' }, t('videoNone')), h('option', { value: 'start_end' }, t('videoStartEnd')), h('option', { value: 'references' }, t('videoRefs')))),
+            h('label', null, t('videoSeconds'), h('select', { className: 'nk-input', value: mode === 'references' ? '8' : seconds, disabled: busy || mode === 'references', onChange: event => setSeconds(event.target.value) },
+              (mode === 'start_end' && images.length === 2 ? ['4', '6'] : ['4', '6', '8']).map(value => h('option', { key: value, value }, value)))),
+            h('label', null, t('videoResolution'), h('select', { className: 'nk-input', value: resolution, disabled: busy, onChange: event => setResolution(event.target.value) }, ['720p', '1080p', '4k'].map(value => h('option', { key: value, value }, value)))),
+            h('label', null, t('videoAspect'), h('select', { className: 'nk-input', value: aspect, disabled: busy, onChange: event => setAspect(event.target.value) }, h('option', { value: 'landscape' }, t('videoLandscape')), h('option', { value: 'portrait' }, t('videoPortrait'))))),
+          mode !== 'none' ? h('label', null, t('videoFiles'), h('input', { className: 'nk-input', type: 'file', accept: 'image/png,image/jpeg,image/webp', multiple: true, disabled: busy || uploading, onChange: event => { void chooseImages(event) } })) : null,
+          h('div', { className: 'nk-note' }, t('videoModeHint')),
+          images.length ? h('div', { className: 'nk-note' }, t('videoImagesReady', { count: images.length })) : null,
+          h('div', { className: 'nk-row' }, btn(t('videoGenerate'), { 'data-primary': true, disabled: busy || uploading || !video.keyId || !model || !prompt.trim() || mode !== 'none' && images.length === 0, onClick: () => void submit() }))),
+        h('div', { className: 'nk-card nk-stack' }, h('div', { className: 'nk-row' }, h('div', { className: 'nk-strong nk-grow' }, t('videoTasks')), btn(t('videoRefresh'), { disabled: busy, onClick: () => { void refreshTasks() } })),
+          h('div', { className: 'nk-note' }, t('videoAutoDownload')),
+          (video.tasks ?? []).length ? h('div', { className: 'nk-list' }, video.tasks.map(task => h('div', { key: task.id, className: 'nk-card', 'data-video-task': task.id },
+            h('div', { className: 'nk-row' }, h('div', { className: 'nk-strong nk-grow' }, statusText(task)), task.progress != null ? h('span', { className: 'nk-note' }, t('videoProgress', { value: task.progress })) : null),
+            h('div', { className: 'nk-note' }, `${t('videoTaskId')}: ${task.id} · ${t('videoCreated')}: ${new Date(task.createdAt).toLocaleString()}`),
+            h('div', { className: 'nk-note' }, task.prompt),
+            task.localPath ? h('div', { className: 'nk-success', role: 'status' }, task.localPath) : task.status === 'completed' ? btn(t('videoDownload'), { disabled: busy, onClick: () => { void saveResult(task) } }) : null,
+            task.error ? h('div', { className: 'nk-warn' }, task.error) : null))) : h('div', { className: 'nk-muted' }, t('videoNoTasks')))
       )
     }
     function keysFromCache(info) {
@@ -339,6 +562,8 @@ window.__ModuleLoader__.load({
       const [editing, setEditing] = React.useState(false)
       const [token, setToken] = React.useState('')
       const [writeBlocked, setWriteBlocked] = React.useState(false)
+      const [siteOrigin, setSiteOrigin] = React.useState(() => info.site?.origin ?? '')
+      React.useEffect(() => { setSiteOrigin(info.site?.origin ?? '') }, [info.site?.origin])
       const [loaded, setLoaded] = React.useState(() => info.keyDirectory?.complete === true)
       const accept = data => {
         if (!Array.isArray(data.selectedKeys)) throw new Error(t('versionMismatch'))
@@ -357,7 +582,7 @@ window.__ModuleLoader__.load({
       const connect = async () => {
         const result = await run(async () => {
           const credential = token; setToken('')
-          const data = await call('connect', { managementToken: credential }); accept(data); setWriteBlocked(false)
+          const data = await call('connect', { managementToken: credential, url: siteOrigin }); accept(data); setWriteBlocked(false)
           const fresh = await call('describe'); setInfo(fresh); invalidate(); return fresh
         })
         if (result) { setEditing(false); setNotice(t('saved')) }
@@ -382,8 +607,11 @@ window.__ModuleLoader__.load({
         h('div', { className: 'nk-card' }, h('div', { className: 'nk-row' }, h('div', { className: 'nk-grow' },
           h('div', { className: 'nk-strong' }, t(info.connection.managementToken.configured ? 'connected' : 'notConnected')),
           h('div', { className: 'nk-note' }, info.site.origin)), btn(t(info.connection.managementToken.configured ? 'reconnect' : 'connection'), { disabled: busy, onClick: () => setEditing(value => !value) })),
-          editing ? h('div', { className: 'nk-stack' }, h('label', null, t('tokenLabel'), h('input', { className: 'nk-input', type: 'password', autoComplete: 'off', placeholder: t('tokenPlaceholder'), value: token, onChange: event => setToken(event.target.value) })), h('div', { className: 'nk-note' }, t('tokenHint')),
-            h('div', { className: 'nk-row' }, btn(t('save'), { disabled: busy || !token.trim(), onClick: connect }), btn(t('cancel'), { disabled: busy, onClick: () => { setEditing(false); setToken('') } }))) : null),
+          editing ? h('div', { className: 'nk-stack' },
+            h('label', null, t('siteOrigin'), h('input', { className: 'nk-input', type: 'url', value: siteOrigin, disabled: busy, onChange: event => setSiteOrigin(event.target.value), 'aria-label': t('siteOrigin') })),
+            h('div', { className: 'nk-note' }, `${t('siteHint')} · ${t('siteDefault', { value: info.site?.defaultOrigin ?? '' })}`),
+            h('label', null, t('tokenLabel'), h('input', { className: 'nk-input', type: 'password', autoComplete: 'off', placeholder: t('tokenPlaceholder'), value: token, onChange: event => setToken(event.target.value) })), h('div', { className: 'nk-note' }, t('tokenHint')),
+            h('div', { className: 'nk-row' }, btn(t('save'), { disabled: busy || !siteOrigin.trim(), onClick: connect }), btn(t('cancel'), { disabled: busy, onClick: () => { setEditing(false); setToken(''); setSiteOrigin(info.site?.origin ?? '') } }))) : null),
         h('div', { className: 'nk-row' }, h('input', { className: 'nk-input nk-search', type: 'search', placeholder: t('searchKeys'), 'aria-label': t('searchKeys'), value: query, onChange: event => setQuery(event.target.value) }), btn(t('refresh'), { disabled: busy || !info.connection.managementToken.configured, onClick: () => void run(load) })),
         h('div', { className: 'nk-row' }, h('div', { className: 'nk-strong nk-grow' }, t('myKeys')), h('span', { className: 'nk-note' }, t('keyCount', { count: info.keyDirectory?.total ?? visible.length }))),
         h(SelectCheckbox, { checked: all, mixed: !all && eligible.some(key => selected.has(key.id)), disabled: busy || eligible.length === 0, onChange: toggleVisible }, t(query ? all ? 'clearVisible' : 'selectVisible' : all ? 'clearAll' : 'selectAll')),

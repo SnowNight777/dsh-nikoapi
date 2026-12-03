@@ -138,7 +138,8 @@ await test('image sizes pass through arbitrary non-empty values without plugin v
   assert.equal(normalizeSize(undefined), 'auto')
   assert.equal(normalizeSize('auto'), 'auto')
   assert.equal(normalizeSize('  4096x2160  '), '4096x2160')
-  assert.equal(normalizeSize('2048x3072'), '2048x3072')
+  assert.equal(normalizeSize('2048x1152'), '2048x1152')
+  assert.equal(normalizeSize('1536x1024'), '1536x1024')
 })
 
 await test('image downloads accept dynamic public HTTPS hosts and pin the validated address', async () => {
