@@ -374,6 +374,7 @@ try {
       assert.equal(host.providers['nikoapi-11'].apiKeyEnv, 'NIKOAPI_API_KEY_11')
       assert.equal(host.providers['nikoapi-12'].apiKeyEnv, 'NIKOAPI_API_KEY_12')
       await host.call('setGroup', { keyId: 12, group: 'vip' })
+      await host.call('previewModels') // wait behind the scheduled group-specific refresh
       assert.deepEqual(host.providers['nikoapi-12'].models.map(row => row.id), ['gpt-test', 'gemini-test'], 'group changes preserve explicit choices')
       assert.equal(host.providers['nikoapi-12'].api, 'openai-responses', 'the group still has one selected protocol')
       assert.equal(host.providers['nikoapi-12-gemini'], undefined)
@@ -592,6 +593,72 @@ try {
   const keyDirectory = { keys: directoryKeys, total: 2, complete: true, autoGroups: [], autoGroupLimit: null, groups: [], groupDescriptions: false,
     at: '2026-11-30T00:00:00.000Z' }
 
+  await test('pricing and per-Key model lists are reused briefly and force refresh bypasses both caches', async () => {
+    const originalModels = structuredClone(mock.models.get(MODEL_KEY))
+    const initial = { ...emptyState(), selectedKeys: [boundKey], keyDirectory }
+    const host = await startMockHost(mock.origin, initial, { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY]] })
+    try {
+      const pricingBefore = mock.requests.get('/api/pricing') ?? 0
+      const directoryBefore = mock.requests.get('/api/token/') ?? 0
+      const statusBefore = mock.requests.get('/api/status') ?? 0
+      await host.call('listKeys')
+      await host.call('listKeys')
+      assert.equal((mock.requests.get('/api/pricing') ?? 0) - pricingBefore, 1, 'the same site/PAT price table is reused')
+      assert.equal((mock.requests.get('/api/token/') ?? 0) - directoryBefore, 1, 'the Key directory is reused inside its TTL')
+      assert.equal((mock.requests.get('/api/status') ?? 0) - statusBefore, 1, 'site status is reused inside its TTL')
+      await host.call('listKeys', { force: true })
+      assert.equal((mock.requests.get('/api/token/') ?? 0) - directoryBefore, 2, 'force refresh bypasses the directory cache')
+      assert.equal((mock.requests.get('/api/status') ?? 0) - statusBefore, 1, 'directory refresh does not need to refetch stable site status')
+
+      const modelsBefore = mock.requests.get('/v1/models') ?? 0
+      const first = await host.call('previewModels', { force: true })
+      assert.equal(first.body.ok, true, JSON.stringify(first.body))
+      assert.equal((mock.requests.get('/v1/models') ?? 0) - modelsBefore, 1)
+      await host.call('unregisterModels')
+      const reused = await host.call('previewModels')
+      assert.equal(reused.body.ok, true, JSON.stringify(reused.body))
+      assert.equal((mock.requests.get('/v1/models') ?? 0) - modelsBefore, 1, 'a recent Key model list is reused after preview invalidation')
+
+      mock.setModels(MODEL_KEY, [originalModels[0]])
+      const forced = await host.call('previewModels', { force: true })
+      assert.equal(forced.body.ok, true, JSON.stringify(forced.body))
+      assert.equal((mock.requests.get('/v1/models') ?? 0) - modelsBefore, 2, 'force refresh bypasses the model cache')
+      assert.deepEqual(forced.body.data.keys[0].models.map(row => row.modelId), ['gpt-test'])
+      assert.ok((mock.requests.get('/api/pricing') ?? 0) - pricingBefore >= 2, 'force refresh also bypasses the account pricing cache')
+    } finally {
+      await host.close()
+      mock.setModels(MODEL_KEY, originalModels)
+    }
+  })
+
+  await test('changing a Key group refreshes only that Key model preview', async () => {
+    const otherKey = { id: 12, name: 'prod', group: 'vip', autoGroups: null, crossGroupRetry: false, status: 'enabled' }
+    const initial = { ...emptyState(), selectedKeys: [boundKey, otherKey], keyDirectory }
+    const host = await startMockHost(mock.origin, initial, { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL],
+      ['NIKOAPI_API_KEY_11', MODEL_KEY], ['NIKOAPI_API_KEY_12', SECOND_MODEL_KEY]] })
+    try {
+      const before = mock.requests.get('/v1/models') ?? 0
+      const preview = await host.call('previewModels', { force: true })
+      assert.equal(preview.body.ok, true, JSON.stringify(preview.body))
+      assert.equal((mock.requests.get('/v1/models') ?? 0) - before, 2, 'initial preview fetches both selected Keys')
+      const gate = mock.blockNext('/v1/models')
+      try {
+        const result = await Promise.race([
+          host.call('setGroup', { keyId: 11, group: 'vip' }),
+          new Promise(resolve => setTimeout(() => resolve(null), 2_000)),
+        ])
+        assert.ok(result, 'group update must return without waiting for the model endpoint')
+        assert.equal(result.body.ok, true, JSON.stringify(result.body))
+        assert.equal(result.body.data.previewRefreshPending, true)
+        assert.equal(result.body.data.key.group, 'vip')
+        await Promise.race([gate.started, new Promise(resolve => setTimeout(resolve, 2_000))])
+      } finally { gate.release() }
+      const refreshed = await host.call('previewModels')
+      assert.equal(refreshed.body.ok, true, JSON.stringify(refreshed.body))
+      assert.equal((mock.requests.get('/v1/models') ?? 0) - before, 3, 'group update refreshes only Key #11, reusing Key #12 data')
+    } finally { await host.close() }
+  })
+
   await test('image settings accept any directory Key and persist the default model and directory', async () => {
     const host = await startMockHost(mock.origin, { ...emptyState(), selectedKeys: [boundKey], keyDirectory })
     try {
@@ -672,8 +739,8 @@ try {
       const configured = await host.call('videoSave', { keyId: 12 })
       assert.equal(configured.body.ok, true, JSON.stringify(configured.body))
       assert.equal(configured.body.data.keyId, 12)
-      assert.deepEqual(configured.body.data.models.map(row => row.id), ['gpt-test', 'gemini-test', 'veo-fast-test'])
-      assert.equal(configured.body.data.models.find(row => row.id === 'veo-fast-test')?.priceLabel, '720p ¥0.12/次 · 1080p ¥0.12/次 · 4K ¥0.24/次')
+      assert.deepEqual(configured.body.data.models.map(row => row.id), ['gpt-test', 'gemini-test', 'veo-3.1-fast'])
+      assert.equal(configured.body.data.models.find(row => row.id === 'veo-3.1-fast')?.priceLabel, '720p ¥0.12/次 · 1080p ¥0.12/次 · 4K ¥0.24/次')
       assert.ok([...host.secrets].some(([ref, value]) => ref === 'NIKOAPI_VIDEO_KEY_12' && value === SECOND_MODEL_KEY))
       assert.equal(host.secrets.has('NIKOAPI_API_KEY_12'), false, 'video Key must not become an LLM provider credential')
       assert.deepEqual((await host.call('describe')).body.data.connection.keys.map(row => row.id), [11])
@@ -686,8 +753,8 @@ try {
     try {
       const cached = await restarted.call('videoModels')
       assert.equal(cached.body.ok, true, JSON.stringify(cached.body))
-      assert.deepEqual(cached.body.data.rows.map(row => row.id), ['gpt-test', 'gemini-test', 'veo-fast-test'])
-      assert.equal(cached.body.data.rows.find(row => row.id === 'veo-fast-test')?.priceLabel, '720p ¥0.12/次 · 1080p ¥0.12/次 · 4K ¥0.24/次')
+      assert.deepEqual(cached.body.data.rows.map(row => row.id), ['gpt-test', 'gemini-test', 'veo-3.1-fast'])
+      assert.equal(cached.body.data.rows.find(row => row.id === 'veo-3.1-fast')?.priceLabel, '720p ¥0.12/次 · 1080p ¥0.12/次 · 4K ¥0.24/次')
       assert.equal(mock.requests.get('/v1/models') ?? 0, modelCalls, 're-entry should restore cache without another API request')
     } finally { await restarted.close() }
   })
@@ -697,7 +764,7 @@ try {
     const host = await startMockHost(mock.origin, initial, { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
     try {
       await host.call('videoSave', { keyId: 12 })
-      const args = { model: 'veo-fast-test', prompt: 'A quote only', resolution: '720p', seconds: 4, aspect: 'landscape' }
+      const args = { model: 'veo-3.1-fast', prompt: 'A quote only', resolution: '720p', seconds: 4, aspect: 'landscape' }
       const quote = await host.call('videoEstimate', args)
       assert.equal(quote.body.ok, true, JSON.stringify(quote.body))
       assert.equal(quote.body.data.estimate.label, '约 ¥0.12')
@@ -720,7 +787,7 @@ try {
       await host.call('imageSave', { dir: host.home })
       const configured = await host.call('videoSave', { keyId: 12 })
       assert.equal(configured.body.ok, true, JSON.stringify(configured.body))
-      const args = { model: 'veo-fast-test', prompt: 'A test clip', resolution: '720p', seconds: 4, aspect: 'landscape' }
+      const args = { model: 'veo-3.1-fast', prompt: 'A test clip', resolution: '720p', seconds: 4, aspect: 'landscape' }
       const quote = await host.call('videoSubmit', args)
       assert.equal(quote.body.ok, true, JSON.stringify(quote.body))
       assert.equal(quote.body.data.requiresConfirmation, true)
@@ -762,7 +829,7 @@ try {
       const png = (width, height, marker) => { const bytes = Buffer.alloc(25); Buffer.from([137,80,78,71,13,10,26,10]).copy(bytes); bytes.writeUInt32BE(width,16); bytes.writeUInt32BE(height,20); bytes[24] = marker; return bytes }
       const first = join(objects, 'first.png'), second = join(objects, 'second.png')
       await writeFile(first, png(20, 30, 1)); await writeFile(second, png(40, 50, 2))
-      const args = { model: 'veo-fast-test', prompt: 'Use the confirmed frames', resolution: '720p', seconds: 4, aspect: 'landscape',
+      const args = { model: 'veo-3.1-fast', prompt: 'Use the confirmed frames', resolution: '720p', seconds: 4, aspect: 'landscape',
         referenceMode: 'start_end', referenceImagePaths: [first, second] }
       const quote = await host.call('videoEstimate', args)
       assert.equal(quote.body.ok, true, JSON.stringify(quote.body))
@@ -805,7 +872,7 @@ try {
     const now = new Date().toISOString()
     const upstreamId = 'upstream-status-unknown'
     const initial = { ...emptyState(), video: { ...emptyState().video, tasks: [{ id: 'local-unknown', upstreamId, site: mock.origin, keyId: 12,
-      model: 'veo-fast-test', prompt: 'saved task', status: 'unknown', progress: null, createdAt: now, submittedAt: now, params: { aspect: 'landscape', seconds: 4, resolution: '720p', referencesCount: 0, referenceMode: 'none' } }] } }
+      model: 'veo-3.1-fast', prompt: 'saved task', status: 'unknown', progress: null, createdAt: now, submittedAt: now, params: { aspect: 'landscape', seconds: 4, resolution: '720p', referencesCount: 0, referenceMode: 'none' } }] } }
     const host = await startMockHost(mock.origin, initial, { secrets: [['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
     mock.registerVideoTask(upstreamId)
     try {
@@ -820,7 +887,7 @@ try {
     const now = new Date().toISOString()
     const upstreamId = 'upstream-task-failed'
     const initial = { ...emptyState(), video: { ...emptyState().video, tasks: [{ id: 'local-failed', upstreamId, site: mock.origin, keyId: 12,
-      model: 'veo-fast-test', prompt: 'bad frame', status: 'in_progress', progress: 42, createdAt: now, submittedAt: now, params: { aspect: 'landscape', seconds: 4, resolution: '720p', referencesCount: 0, referenceMode: 'none' } }] } }
+      model: 'veo-3.1-fast', prompt: 'bad frame', status: 'in_progress', progress: 42, createdAt: now, submittedAt: now, params: { aspect: 'landscape', seconds: 4, resolution: '720p', referencesCount: 0, referenceMode: 'none' } }] } }
     const host = await startMockHost(mock.origin, initial, { secrets: [['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
     mock.failVideoTask(upstreamId, 'reference frame rejected by provider')
     try {

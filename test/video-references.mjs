@@ -29,6 +29,8 @@ try {
   const arbitraryPath = await loadImageReferences([generated])
   assert.deepEqual(arbitraryPath.order.map(row => row.filename), ['batch-image-01.bin'], 'accepts a valid image from any absolute local path, regardless of extension')
   assert.match(arbitraryPath.dataUrls[0], /^data:image\/png;base64,/)
+  const manyUnknownModelRefs = await loadImageReferences(Array(31).fill(generated))
+  assert.equal(manyUnknownModelRefs.order.length, 31, 'does not impose the known-model count limit while reading paths')
   await assert.rejects(loadImageReferences(['relative.png']), /absolute local file path/)
   await assert.rejects(loadImageReferences([generatedDir]), /regular file/)
   await assert.rejects(loadImageReferences([join(home, 'missing.png')]), /not found/)

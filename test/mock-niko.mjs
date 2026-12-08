@@ -46,6 +46,15 @@ export async function startMockNiko(options = {}) {
   }
   const requests = new Map()
   const failures = new Set()
+  const requestGates = new Map()
+  function blockNext(path) {
+    let start, release
+    const started = new Promise(resolve => { start = resolve })
+    const released = new Promise(resolve => { release = resolve })
+    const gate = { started, release, markStarted: start, wait: released }
+    requestGates.set(path, gate)
+    return { started, release: () => { release(); if (requestGates.get(path) === gate) requestGates.delete(path) } }
+  }
   let expression = 'p * 2'
   let videoRate = 0.6
   const seenByTrap = []
@@ -56,6 +65,8 @@ export async function startMockNiko(options = {}) {
   const site = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     requests.set(url.pathname, (requests.get(url.pathname) ?? 0) + 1)
+    const gate = requestGates.get(url.pathname)
+    if (gate) { requestGates.delete(url.pathname); gate.markStarted(); await gate.wait }
     if (failures.has(url.pathname)) return send(res, 503, { success: false, message: 'synthetic upstream unavailable' })
     const token = bearer(req)
     if (url.pathname === '/api/status') return send(res, 200, { success: true, data: { version: '2026.11.06-78a1a249', quota_per_unit: 500000, quota_display_type: 'CNY', system_name: 'NikoAPI' } })
@@ -113,7 +124,7 @@ export async function startMockNiko(options = {}) {
       const rows = models.get(token)
       const videoOnly = token === SECOND_MODEL_KEY
       if (!rows) return send(res, 401, { success: false, message: 'invalid token' })
-      return send(res, 200, { object: 'list', data: videoOnly ? [...rows, { id: 'veo-fast-test' }] : rows })
+      return send(res, 200, { object: 'list', data: videoOnly ? [...rows, { id: 'veo-3.1-fast' }] : rows })
     }
     if (url.pathname === '/api/usage/token/') {
       if (!modelCatalogs.has(token)) return send(res, 401, { success: false, message: 'Invalid Bearer token' })
@@ -126,14 +137,14 @@ export async function startMockNiko(options = {}) {
       { model_name: 'gemini-test', quota_type: 0, model_ratio: 1, completion_ratio: 1.5, cache_ratio: 0.2, create_cache_ratio: 0.2, enable_groups: ['vip'], supported_endpoint_types: ['openai-response', 'gemini'] },
       { model_name: 'llama-test', quota_type: 0, model_ratio: 1, completion_ratio: 1, cache_ratio: 0.1, create_cache_ratio: 0.1, enable_groups: ['vip'] },
       { model_name: 'per-call-test', quota_type: 1, model_price: 0.02, enable_groups: ['default'] },
-      { model_name: 'veo-fast-test', quota_type: 0, billing_mode: 'tiered_expr', billing_expr: `u("resolution") == "720p" ? tier("720p", u("videos") * ${videoRate}) : u("resolution") == "1080p" ? tier("1080p", u("videos") * ${videoRate}) : tier("4k", u("videos") * ${videoRate * 2})`, billing_usage_schema: { videos: { type: 'number', unit: 'count', unitLabel: { zh: '次' } }, resolution: { enum: ['720p', '1080p', '4k'] } }, enable_groups: ['default', 'vip'] },
+      { model_name: 'veo-3.1-fast', quota_type: 0, billing_mode: 'tiered_expr', billing_expr: `u("resolution") == "720p" ? tier("720p", u("videos") * ${videoRate}) : u("resolution") == "1080p" ? tier("1080p", u("videos") * ${videoRate}) : tier("4k", u("videos") * ${videoRate * 2})`, billing_usage_schema: { videos: { type: 'number', unit: 'count', unitLabel: { zh: '次' } }, resolution: { enum: ['720p', '1080p', '4k'] } }, enable_groups: ['default', 'vip'] },
       { model_name: 'tiered-test', quota_type: 0, model_ratio: 1, billing_mode: 'tiered_expr', billing_expr: expression, enable_groups: ['default'] },
       { model_name: 'missing-ratio-test', quota_type: 0, model_ratio: 1, enable_groups: ['default'] },
     ], group_ratio: { default: 0.5, vip: 0.2, 'GPT官key': 0.15 }, usable_group: { default: '默认分组说明', vip: '开发分组说明', 'GPT官key': 'SVIP有效价' }, auto_groups: ['default', 'vip'] }, [PAT_FULL, PAT_READONLY].includes(token) ? { 'auth-version': 'synthetic-account-identity' } : {})
     return send(res, 404, { success: false, message: 'not found' })
   })
   await listen(site)
-  return { origin: `http://127.0.0.1:${site.address().port}`, trapOrigin: `http://127.0.0.1:${trapPort}`, seenByTrap, groupUpdates, requests, failures, keys, models, modelCatalogs, submittedVideoPayloads,
+  return { origin: `http://127.0.0.1:${site.address().port}`, trapOrigin: `http://127.0.0.1:${trapPort}`, seenByTrap, groupUpdates, requests, failures, keys, models, modelCatalogs, submittedVideoPayloads, blockNext,
     setVideoRate(value) { videoRate = value },
     registerVideoTask(id) { videoTasks.set(id, { id, status: 'queued', params: {} }) },
     failVideoTask(id, message) { videoTasks.set(id, { id, status: 'failed', error: message, params: {} }) },

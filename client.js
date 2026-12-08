@@ -571,7 +571,7 @@ window.__ModuleLoader__.load({
         setSelected(new Set(data.selectedKeys.map(key => key.id)))
       }
       const load = React.useCallback(async () => {
-        const data = await call('listKeys'); accept(data); setInfo(await call('describe')); return data
+        const data = await call('listKeys', { force: true }); accept(data); setInfo(await call('describe')); return data
       }, [setInfo])
       React.useEffect(() => {
         const directory = info.keyDirectory

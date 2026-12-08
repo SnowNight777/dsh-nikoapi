@@ -17,6 +17,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { basename, join, resolve } from 'node:path'
 import { createVideoClient, normalizeSiteOrigin, normalizeVideoRequest, saveVideo } from './lib/video-client.js'
 import { priceVideoModels, estimateVideoPrice, priceFingerprint } from './lib/video-models.js'
+import { videoCapabilities } from './lib/video-capabilities.js'
 import { loadImageReferences } from './lib/video-references.js'
 
 export const name = 'nikoapi'
@@ -105,6 +106,82 @@ export function apply(ctx, config = {}) {
   const credentials = () => ctx.get('credentials')
   const settings = () => ctx.get('settings')
   const niko = () => createNikoClient({ baseUrl: origin })
+
+  /**
+   * The price table is a large account-wide document that changes rarely, yet every Key
+   * preview, catalogue refresh and quote used to fetch its own copy. One short-lived entry
+   * per site and credential identity removes that duplication; a non-forced refresh failure
+   * can serve the last known table (flagged stale), while forced refreshes fail closed.
+   */
+  const PRICING_TTL_MS = 5 * 60_000
+  const pricingCache = new Map()
+  async function pricingFor({ force = false } = {}, identity = 'pat') {
+    const cacheKey = `${origin}|${identity}`
+    const hit = pricingCache.get(cacheKey)
+    if (!force && hit && Date.now() - hit.at < PRICING_TTL_MS) return hit
+    try {
+      const credential = identity === 'anonymous' ? undefined : await requirePat()
+      const table = await niko().pricing(credential, { requireIdentity: identity === 'identity' })
+      const entry = { ...table, at: Date.now(), stale: false }
+      if (pricingCache.size >= 8) pricingCache.delete(pricingCache.keys().next().value)
+      pricingCache.set(cacheKey, entry)
+      return entry
+    } catch (error) {
+      if (hit && !force) return { ...hit, stale: true }
+      throw error
+    }
+  }
+  /** Site or management-token changes make the cached table describe the wrong account. */
+  const clearPricingCache = () => pricingCache.clear()
+  const KEY_DIRECTORY_TTL_MS = 60_000
+  const keyDirectoryCache = new Map()
+  async function keyDirectoryFor({ force = false, site = origin } = {}) {
+    const hit = keyDirectoryCache.get(site)
+    if (!force && hit && Date.now() - hit.at < KEY_DIRECTORY_TTL_MS) return hit
+    const pat = await requirePat(), client = createNikoClient({ baseUrl: site })
+    const [result, auto] = await Promise.all([client.allKeys(pat), client.autoGroups(pat).catch(() => ({ groups: [], maxCount: null }))])
+    const entry = { items: result.items.map(directoryKeyMetadata).filter(Boolean), total: result.total, complete: result.complete === true,
+      autoGroups: auto.groups, autoGroupLimit: auto.maxCount, at: Date.now() }
+    if (keyDirectoryCache.size >= 8) keyDirectoryCache.delete(keyDirectoryCache.keys().next().value)
+    keyDirectoryCache.set(site, entry)
+    return entry
+  }
+  const clearKeyDirectoryCache = (site = null) => site ? keyDirectoryCache.delete(site) : keyDirectoryCache.clear()
+  const SITE_STATUS_TTL_MS = 10 * 60_000
+  const siteStatusCache = new Map()
+  async function siteStatusFor({ force = false, site = origin } = {}) {
+    const hit = siteStatusCache.get(site)
+    if (!force && hit && Date.now() - hit.at < SITE_STATUS_TTL_MS) return hit.status
+    const status = await createNikoClient({ baseUrl: site }).status()
+    if (siteStatusCache.size >= 8) siteStatusCache.delete(siteStatusCache.keys().next().value)
+    siteStatusCache.set(site, { status, at: Date.now() })
+    return status
+  }
+  const clearSiteStatusCache = (site = null) => site ? siteStatusCache.delete(site) : siteStatusCache.clear()
+  /**
+   * Per-Key usage and model lists are fetched together for each preview. Reuse them briefly;
+   * manual refresh bypasses the cache, while a group edit invalidates only the changed Key.
+   */
+  const MODELS_TTL_MS = 60_000
+  const modelsCache = new Map()
+  async function modelPreviewFor(keyId, credential, { force = false } = {}) {
+    const credentialTag = createHash('sha256').update(String(credential)).digest('hex').slice(0, 16)
+    const cacheKey = `${origin}|${keyId}|${credentialTag}`
+    const hit = modelsCache.get(cacheKey)
+    if (!force && hit && Date.now() - hit.at < MODELS_TTL_MS) return hit
+    const client = niko()
+    const [usage, models] = await Promise.all([client.usage(credential).catch(() => null), client.listModels(credential)])
+    const entry = { usage, models, at: Date.now() }
+    if (modelsCache.size >= 32) modelsCache.delete(modelsCache.keys().next().value)
+    modelsCache.set(cacheKey, entry)
+    return entry
+  }
+  /** Site, Key credential or group changes can invalidate all or one Key's preview data. */
+  const clearModelsCache = (keyId = null, site = origin) => {
+    if (!Number.isSafeInteger(keyId)) { modelsCache.clear(); return }
+    const prefix = `${site}|${keyId}|`
+    for (const cacheKey of modelsCache.keys()) if (cacheKey.startsWith(prefix)) modelsCache.delete(cacheKey)
+  }
 
   async function requirePat() {
     const store = credentials()
@@ -204,7 +281,7 @@ export function apply(ctx, config = {}) {
     if (!keyId) return { keyId: null, rows: [], at: null, model: '' }
     const cached = catalogueEntry('video', keyId)
     const withPrices = async models => {
-      const pricing = await imageClient().pricing(await requirePat()).catch(() => null)
+      const pricing = await pricingFor().catch(() => null)
       const key = imageKeyRow(keyId)
       return priceVideoModels({ models, pricingRows: pricing?.rows, groupRatio: pricing?.groupRatio,
         keyGroup: key?.group, autoGroups: key?.autoGroups })
@@ -220,7 +297,7 @@ export function apply(ctx, config = {}) {
     const key = imageKeyRow(keyId)
     const [availableModels, pricing] = await Promise.all([
       videoClient().listModels(secret),
-      imageClient().pricing(await requirePat()).catch(() => null),
+      pricingFor().catch(() => null),
     ])
     const rows = priceVideoModels({ models: availableModels, pricingRows: pricing?.rows, groupRatio: pricing?.groupRatio,
       keyGroup: key?.group, autoGroups: key?.autoGroups })
@@ -274,13 +351,18 @@ export function apply(ctx, config = {}) {
     return { model, normalized, referenceImages: references.dataUrls, referenceSignature: references.signature, referenceOrder: references.order,
       referenceOrderConfirmed: input.referenceOrderConfirmed === true }
   }
-  async function currentVideoPricing(keyId, site) {
+  async function currentVideoPricing(keyId, site, { force = false } = {}) {
     const pat = await requirePat()
     const client = createNikoClient({ baseUrl: site })
-    const [pricing, listing] = await Promise.all([client.pricing(pat), client.allKeys(pat)])
-    const metadata = listing.items.find(row => row.id === keyId)
-    if (!metadata) throw fail('bad_input', 'the selected video Key is no longer available on this site')
-    const key = directoryKeyMetadata(metadata)
+    // Quote creation can reuse the short-lived table/directory; paid submission forces both so
+    // a tariff or Key-group change between estimate and confirmation invalidates the quote.
+    const [pricing, directory] = await Promise.all([
+      site === origin ? pricingFor({ force }).catch(() => null) : client.pricing(pat).catch(() => null),
+      keyDirectoryFor({ force, site }),
+    ])
+    if (!pricing || pricing.stale) throw fail('upstream', 'the price table is unavailable or stale; the video estimate cannot be verified')
+    const key = directory.items.find(row => row.id === keyId)
+    if (!key) throw fail('bad_input', 'the selected video Key is no longer available on this site')
     return { pricing, key }
   }
   async function createVideoQuote(input = {}) {
@@ -302,7 +384,7 @@ export function apply(ctx, config = {}) {
     for (const [id, quote] of videoQuotes) if (Date.parse(quote.expiresAt) < Date.now()) videoQuotes.delete(id)
     while (videoQuotes.size > 100) videoQuotes.delete(videoQuotes.keys().next().value)
     const requiresOrderConfirmation = referenceOrder.length > 1 && !referenceOrderConfirmed
-    return { quoteId, expiresAt, model, estimate, params: { resolution: normalized.resolution, seconds: normalized.seconds, aspect: normalized.aspect,
+    return { quoteId, expiresAt, model, estimate, capabilities: videoCapabilities(model), params: { resolution: normalized.resolution, seconds: normalized.seconds, aspect: normalized.aspect,
       referenceMode: normalized.referenceMode, referenceOrder }, requiresOrderConfirmation,
       referenceOrderConfirmed: referenceOrder.length <= 1 || referenceOrderConfirmed }
   }
@@ -324,7 +406,7 @@ export function apply(ctx, config = {}) {
     const catalogue = await videoCatalogueFor()
     if (!catalogue.rows.some(row => row.id === model)) throw fail('bad_input', 'choose a model from the current video Key list')
     const keyId = state.video.keyId, site = origin
-    const { pricing, key } = await currentVideoPricing(keyId, site)
+    const { pricing, key } = await currentVideoPricing(keyId, site, { force: true })
     const currentEstimate = estimateVideoPrice({ modelId: model, resolution: normalized.resolution, seconds: normalized.seconds,
       pricingRows: pricing.rows, groupRatio: pricing.groupRatio, keyGroup: key.group, autoGroups: key.autoGroups })
     const currentFingerprint = priceFingerprint({ modelId: model, pricingRows: pricing.rows, groupRatio: pricing.groupRatio,
@@ -457,7 +539,7 @@ export function apply(ctx, config = {}) {
     state.site = null
     state.image = { ...state.image, models: [], catalogueSite: next, at: null }
     state.video = { ...state.video, models: [], catalogueSite: next, at: null }
-    imageCatalogues.clear(); bump()
+    imageCatalogues.clear(); clearPricingCache(); clearKeyDirectoryCache(); clearSiteStatusCache(); clearModelsCache(); bump()
     await save()
     if (state.registration.routes.length) await writeRoutes(entriesFor())
     return describe()
@@ -476,7 +558,7 @@ export function apply(ctx, config = {}) {
     }
     const { secret } = await requireImageKey()
     const client = imageClient()
-    const [models, pricing] = await Promise.all([client.listModels(secret), client.pricing()])
+    const [models, pricing] = await Promise.all([client.listModels(secret), pricingFor({}, 'anonymous')])
     const keyRow = imageKeyRow(keyId)
     const rows = imageCatalogue({ models, pricingRows: pricing.rows, groupRatio: pricing.groupRatio, keyGroup: keyRow?.group })
     const model = pickImageModel(rows, persisted?.model || state.image.model)
@@ -779,30 +861,30 @@ export function apply(ctx, config = {}) {
     return costDescription()
   }
 
-  async function listKeys() {
-    const pat = await requirePat(), client = niko()
-    const [site, result, auto, pricing] = await Promise.all([client.status(), client.allKeys(pat),
-      client.autoGroups(pat).catch(() => ({ groups: [], maxCount: null })),
-      client.pricing(pat).catch(() => ({ rows: [], groupRatio: {}, usableGroup: {}, autoGroups: [] }))])
+  async function listKeys({ force = false } = {}) {
+    const [site, directory, pricing] = await Promise.all([siteStatusFor(), keyDirectoryFor({ force }),
+      pricingFor().catch(() => ({ rows: [], groupRatio: {}, usableGroup: {}, autoGroups: [] }))])
     state.site = { version: site.version, currency: site.displayCurrency, quotaPerUnit: site.quotaPerUnit, usdExchangeRate: site.usdExchangeRate }
-    const fresh = new Map(result.items.map(key => [key.id, key]))
-    let identityChanged = false
+    const fresh = new Map(directory.items.map(key => [key.id, key]))
+    const changedKeys = []
     state.selectedKeys = state.selectedKeys.map(key => {
       const next = fresh.get(key.id)
       const metadata = next ? keyMetadata(next) : { ...key, status: 'missing' }
-      identityChanged ||= keyPriceIdentity(key) !== keyPriceIdentity(metadata)
+      if (keyPriceIdentity(key) !== keyPriceIdentity(metadata)) changedKeys.push(key.id)
       return metadata
     })
-    if (identityChanged) {
+    if (changedKeys.length) {
       bump(); prunePrices()
+      for (const keyId of changedKeys) clearModelsCache(keyId)
       await writeRoutes(entriesFor())
     }
     const groups = normalizeGroups({ usableGroup: pricing.usableGroup, groupRatio: pricing.groupRatio })
-    state.lastSyncedAt = new Date().toISOString()
-    state.keyDirectory = { keys: result.items.map(directoryKeyMetadata).filter(Boolean), total: result.total, complete: true,
-      autoGroups: auto.groups, autoGroupLimit: auto.maxCount, groups, groupDescriptions: groups.some(group => group.desc !== ''), at: state.lastSyncedAt }
+    const syncedAt = new Date(directory.at).toISOString()
+    state.lastSyncedAt = syncedAt
+    state.keyDirectory = { keys: directory.items, total: directory.total, complete: directory.complete,
+      autoGroups: directory.autoGroups, autoGroupLimit: directory.autoGroupLimit, groups, groupDescriptions: groups.some(group => group.desc !== ''), at: syncedAt }
     await save()
-    if (identityChanged && state.confirmed.length) await previewModels({ force: true })
+    if (changedKeys.length && state.confirmed.length) await previewModels({ refreshKeyIds: changedKeys })
     else await syncCosts()
     return { site, ...state.keyDirectory, selectedKeys: state.selectedKeys }
   }
@@ -817,9 +899,9 @@ export function apply(ctx, config = {}) {
     const probe = createNikoClient({ baseUrl: nextOrigin })
     await probe.listKeys(token, { size: 1 })
     if (nextOrigin !== origin) await saveSite({ url: nextOrigin })
-    if (supplied) await credentials().set(PAT_REF, token)
+    if (supplied) { await credentials().set(PAT_REF, token); clearPricingCache(); clearKeyDirectoryCache(); clearModelsCache() }
     bump()
-    return listKeys()
+    return listKeys({ force: true })
   }
   async function selectKeys({ keys }) {
     if (!Array.isArray(keys) || keys.some(key => !Number.isSafeInteger(key?.id) || key.id <= 0)) throw fail('bad_input', 'invalid Key selection')
@@ -830,7 +912,7 @@ export function apply(ctx, config = {}) {
       const previous = state.selectedKeys
       state.selectedKeys = []; state.confirmed = []; state.priceSnapshots = []; state.legacyKeyId = null
       state.image = { ...state.image, keyId: null }
-      imageCatalogues.clear()
+      imageCatalogues.clear(); clearModelsCache()
       bump()
       for (const key of previous) await store?.unset(keyRef(key.id))
       await store?.unset(API_KEY_ENV)
@@ -862,7 +944,7 @@ export function apply(ctx, config = {}) {
     state.selectedKeys = selected
     state.confirmed = state.confirmed.filter(row => selected.some(key => key.id === row.keyId))
     state.legacyKeyId = null
-    bump(); prunePrices(); imageCatalogues.clear()
+    bump(); prunePrices(); imageCatalogues.clear(); clearModelsCache()
     if (state.registration.routes.length || state.confirmed.length) await writeRoutes(entriesFor())
     await save()
     for (const key of previous) if (!selected.some(next => next.id === key.id)) {
@@ -874,27 +956,44 @@ export function apply(ctx, config = {}) {
   async function setGroup({ keyId, group, autoGroups, crossGroupRetry }) {
     if (!Number.isSafeInteger(keyId) || keyId <= 0 || typeof group !== 'string' || !group.trim()) throw fail('bad_input', 'invalid Key or group')
     const pat = await requirePat()
-    const source = (await niko().allKeys(pat)).items.find(key => key.id === keyId)
+    const source = (await keyDirectoryFor()).items.find(key => key.id === keyId)
     if (!source) throw fail('bad_input', 'Key is no longer available')
     const nextGroup = group.trim()
     try {
-      await niko().updateGroup(pat, keyId, { group: nextGroup,
+      const updateResult = await niko().updateGroup(pat, keyId, { group: nextGroup,
         autoGroups: Array.isArray(autoGroups) ? autoGroups.filter(value => typeof value === 'string') : source.autoGroups,
         crossGroupRetry: typeof crossGroupRetry === 'boolean' ? crossGroupRetry : source.crossGroupRetry })
-      const updated = (await niko().allKeys(pat)).items.find(key => key.id === keyId)
+      const updated = updateResult?.id === keyId && updateResult.group === nextGroup
+        ? updateResult : (await niko().allKeys(pat)).items.find(key => key.id === keyId)
       if (!updated || updated.group !== nextGroup) throw fail('upstream', 'updated Key metadata was not confirmed; refresh the list')
+      const selectedKey = state.selectedKeys.some(key => key.id === keyId)
+      const refreshPreview = selectedKey && (preview !== null || state.confirmed.some(row => row.keyId === keyId))
+      const refreshRoutes = state.confirmed.some(row => row.keyId === keyId)
       // Changing pricing identity invalidates only this Key's rates; its explicit model choices remain.
       state.priceSnapshots = state.priceSnapshots.filter(row => row.keyId !== keyId)
       prunePrices()
       state.selectedKeys = state.selectedKeys.map(key => key.id === keyId ? keyMetadata(updated) : key)
       state.keyDirectory.keys = state.keyDirectory.keys.map(key => key.id === keyId ? directoryKeyMetadata(updated) : key)
-      if (state.registration.routes.length) await writeRoutes(entriesFor())
+      clearKeyDirectoryCache(); clearModelsCache(keyId)
+      if (refreshRoutes && state.registration.routes.length) await writeRoutes(entriesFor())
+      if (state.video.keyId === keyId) {
+        state.video.catalogues = state.video.catalogues.map(row => row.site === origin && row.keyId === keyId
+          ? { ...row, models: row.models.map(({ priceLabel, priceDetail, ...model }) => model) } : row)
+      }
       bump(); await save()
-      await previewModels({ force: true })
-      return { key: directoryKeyMetadata(updated), selectedKeys: state.selectedKeys }
+      if (refreshPreview) {
+        // Keep the group selector responsive; rebuild the affected preview/prices after the
+        // authoritative group write, without making the UI wait on model and usage endpoints.
+        void enqueue(() => previewModels({ refreshKeyIds: [keyId] })).catch(error => {
+          const failure = safeFailure(error)
+          ctx.logger?.warn?.(formatFailureDiagnostic('groupPreview', error, failure.code))
+        })
+      }
+      return { key: directoryKeyMetadata(updated), selectedKeys: state.selectedKeys, previewRefreshPending: refreshPreview }
     } catch (error) {
       const refreshed = (await niko().allKeys(pat).catch(() => ({ items: [] }))).items.find(key => key.id === keyId)
       if (refreshed) {
+        clearKeyDirectoryCache(); clearModelsCache(keyId)
         state.selectedKeys = state.selectedKeys.map(key => key.id === keyId ? keyMetadata(refreshed) : key)
         state.keyDirectory.keys = state.keyDirectory.keys.map(key => key.id === keyId ? directoryKeyMetadata(refreshed) : key)
         if (state.registration.routes.length) await writeRoutes(entriesFor())
@@ -904,19 +1003,20 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  async function previewModels({ force = false } = {}) {
+  async function previewModels({ force = false, refreshKeyIds = [] } = {}) {
     if (!force && preview) return preview
-    const pat = await requirePat(), client = niko()
-    const freshSite = await client.status()
+    const freshSite = await siteStatusFor({ force })
     state.site = { version: freshSite.version, currency: freshSite.displayCurrency, quotaPerUnit: freshSite.quotaPerUnit, usdExchangeRate: freshSite.usdExchangeRate }
-    const table = await client.pricing(pat, { requireIdentity: true }).catch(() => null)
-    const currency = state.site?.currency || 'USD', keys = []
-    for (const key of state.selectedKeys) {
+    const table = await pricingFor({ force }, 'identity').catch(() => null)
+    const refreshSet = new Set(Array.isArray(refreshKeyIds) ? refreshKeyIds.filter(Number.isSafeInteger) : [])
+    const currency = state.site?.currency || 'USD'
+    const keys = await Promise.all(state.selectedKeys.map(async key => {
       const entry = { id: key.id, name: key.name, group: key.group, usage: null, models: [], error: '', modelsLoaded: false, priceTableLoaded: table !== null }
       try {
         if (key.status !== 'enabled') throw fail('key_missing', `Key #${key.id} is not enabled; refresh the Key list`)
         const credential = await requireKey(key.id)
-        const [usage, models] = await Promise.all([client.usage(credential).catch(() => null), client.listModels(credential)])
+        const cached = await modelPreviewFor(key.id, credential, { force: force || refreshSet.has(key.id) })
+        const { usage, models } = cached
         entry.usage = usage; entry.modelsLoaded = true
         const autoGroups = Array.isArray(key.autoGroups) && key.autoGroups.length ? key.autoGroups : (Array.isArray(table?.autoGroups) ? table.autoGroups : [])
         const candidates = key.group === 'auto' ? autoGroups : key.group ? [key.group] : []
@@ -939,8 +1039,8 @@ export function apply(ctx, config = {}) {
             confirmed: Boolean(prior) }
         }).filter(isLlmModel)
       } catch (error) { entry.error = safeFailure(error).message }
-      keys.push(entry)
-    }
+      return entry
+    }))
     if (disposed) throw fail('disposed', 'plugin is no longer active')
 
     const knownGroups = [...new Set([
@@ -1056,6 +1156,7 @@ export function apply(ctx, config = {}) {
     if (Number.isSafeInteger(state.video?.keyId) && state.video.keyId > 0) await store.unset(videoKeyRef(state.video.keyId, origin))
     for (const key of state.selectedKeys) await store.unset(keyRef(key.id))
     await store.unset(API_KEY_ENV); await store.unset(patRefFor(origin))
+    clearPricingCache(); clearKeyDirectoryCache(); clearSiteStatusCache(); clearModelsCache()
     state = emptyState(); bump()
     await save()
     return describe()

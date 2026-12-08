@@ -17,23 +17,27 @@ await test('site origin accepts HTTPS and loopback only', () => {
 })
 
 await test('video payload handles text, ordered start/end frames and references mode', () => {
-  const text = normalizeVideoRequest({ model: 'veo-fast', prompt: 'A cat', seconds: 8 })
-  assert.deepEqual(text.payload, { model: 'veo-fast', prompt: 'A cat', seconds: '8', resolution: '720p', size: '1280x720' })
-  const frames = normalizeVideoRequest({ model: 'veo-fast', prompt: 'Animate', seconds: 6, referenceMode: 'start_end', referenceImages: [ref, ref], aspect: 'portrait', resolution: '1080p' })
+  const text = normalizeVideoRequest({ model: 'veo-3.1-fast', prompt: 'A cat', seconds: 8 })
+  assert.deepEqual(text.payload, { model: 'veo-3.1-fast', prompt: 'A cat', seconds: '8', resolution: '720p', size: '1280x720' })
+  const frames = normalizeVideoRequest({ model: 'veo-3.1-fast', prompt: 'Animate', seconds: 6, referenceMode: 'start_end', referenceImages: [ref, ref], aspect: 'portrait', resolution: '1080p' })
   assert.equal(frames.payload.seconds, '6')
   assert.deepEqual(frames.payload.input_reference, [ref, ref])
   assert.equal(frames.payload.size, '720x1280')
-  const references = normalizeVideoRequest({ model: 'veo-fast', prompt: 'Style', seconds: 8, referenceMode: 'references', referenceImages: [ref, ref, ref] })
+  const references = normalizeVideoRequest({ model: 'veo-3.1-fast', prompt: 'Style', seconds: 8, referenceMode: 'references', referenceImages: [ref, ref, ref] })
   assert.equal(references.payload.seconds, '8')
   assert.deepEqual(references.payload.reference_images, [ref, ref, ref])
+  const unknownModel = normalizeVideoRequest({ model: 'future-model', prompt: 'test', resolution: '6k', seconds: 37 })
+  assert.equal(unknownModel.payload.model, 'future-model')
+  assert.equal(unknownModel.payload.resolution, '6k')
+  assert.equal(unknownModel.payload.seconds, '37')
   for (const input of [
-    { model: '', prompt: 'x' }, { model: 'm', prompt: '' },
-    { model: 'm', prompt: 'x', referenceMode: 'start_end', referenceImages: [] },
-    { model: 'm', prompt: 'x', referenceMode: 'none', referenceImages: [ref] },
-    { model: 'm', prompt: 'x', referenceMode: 'references', referenceImages: [ref], seconds: 6 },
-    { model: 'm', prompt: 'x', aspect: 'square' }, { model: 'm', prompt: 'x', resolution: '1440p' },
-    { model: 'm', prompt: 'x', referenceMode: 'other' },
-    { model: 'm', prompt: 'x', referenceImages: [`data:image/jpeg;base64,${Buffer.alloc(MAX_REFERENCE_BYTES + 1).toString('base64')}`] },
+    { model: '', prompt: 'x' }, { model: 'veo-3.1-fast', prompt: '' },
+    { model: 'veo-3.1-fast', prompt: 'x', referenceMode: 'start_end', referenceImages: [] },
+    { model: 'veo-3.1-fast', prompt: 'x', referenceMode: 'none', referenceImages: [ref] },
+    { model: 'veo-3.1-fast', prompt: 'x', referenceMode: 'references', referenceImages: [ref], seconds: 6 },
+    { model: 'veo-3.1-fast', prompt: 'x', aspect: 'square' }, { model: 'veo-3.1-fast', prompt: 'x', resolution: '1440p' },
+    { model: 'veo-3.1-fast', prompt: 'x', referenceMode: 'other' },
+    { model: 'veo-3.1-fast', prompt: 'x', referenceImages: [`data:image/jpeg;base64,${Buffer.alloc(MAX_REFERENCE_BYTES + 1).toString('base64')}`] },
   ]) assert.throws(() => normalizeVideoRequest(input), error => error instanceof VideoError && error.code === 'bad_input')
 })
 
@@ -42,22 +46,22 @@ await test('API client lists models, submits, polls and downloads using the sele
   const binary = Buffer.from('mock-video')
   const fetch = async (url, init = {}) => {
     calls.push({ url: String(url), init })
-    if (String(url).endsWith('/v1/models')) return new Response(JSON.stringify({ data: [{ id: 'veo-fast' }, { id: 'veo-fast' }, { id: 'veo-quality', name: 'Quality' }] }), { status: 200 })
+    if (String(url).endsWith('/v1/models')) return new Response(JSON.stringify({ data: [{ id: 'veo-3.1-fast' }, { id: 'veo-3.1-fast' }, { id: 'veo-3.1-lite', name: 'Quality' }] }), { status: 200 })
     if (String(url).endsWith('/v1/videos') && init.method === 'POST') return new Response(JSON.stringify({ data: { id: 'task-1', status: 'queued' } }), { status: 200 })
     if (String(url).endsWith('/v1/videos/task-1')) return new Response(JSON.stringify({ data: { status: 'completed', progress: 100, expires_at: '2026-12-03T00:00:00Z', actual_cost: 0.17, actual_cost_currency: 'CNY' } }), { status: 200 })
     if (String(url).endsWith('/v1/videos/task-1/content')) return new Response(binary, { status: 200, headers: { 'content-type': 'video/mp4' } })
     return new Response('{}', { status: 404 })
   }
   const client = createVideoClient({ baseUrl: 'https://nikoapi.xyz', fetch })
-  assert.deepEqual(await client.listModels('secret-key'), [{ id: 'veo-fast', name: 'veo-fast', price: null }, { id: 'veo-quality', name: 'Quality', price: null }])
-  const submitted = await client.submit('secret-key', { model: 'veo-fast', prompt: 'Test', seconds: 4 })
+  assert.deepEqual(await client.listModels('secret-key'), [{ id: 'veo-3.1-fast', name: 'veo-3.1-fast', price: null }, { id: 'veo-3.1-lite', name: 'Quality', price: null }])
+  const submitted = await client.submit('secret-key', { model: 'veo-3.1-fast', prompt: 'Test', seconds: 4 })
   assert.equal(submitted.id, 'task-1'); assert.equal(submitted.status, 'queued')
   const status = await client.status('secret-key', 'task-1')
   assert.equal(status.status, 'completed'); assert.equal(status.progress, 100); assert.deepEqual(status.actualCost, { amount: 0.17, currency: 'CNY' })
   assert.deepEqual(await client.content('secret-key', 'task-1'), binary)
   assert.ok(calls.every(row => row.init.headers?.authorization === 'Bearer secret-key'))
   const sent = JSON.parse(calls.find(row => row.url.endsWith('/v1/videos') && row.init.method === 'POST').init.body)
-  assert.deepEqual(sent, { model: 'veo-fast', prompt: 'Test', seconds: '4', resolution: '720p', size: '1280x720' })
+  assert.deepEqual(sent, { model: 'veo-3.1-fast', prompt: 'Test', seconds: '4', resolution: '720p', size: '1280x720' })
   assert.equal(calls.some(row => row.url.includes('secret-key')), false)
 })
 
@@ -65,7 +69,7 @@ await test('HTTP errors expose bounded safe upstream reasons instead of only the
   const client = createVideoClient({ baseUrl: 'https://nikoapi.xyz', fetch: async () => new Response(JSON.stringify({
     error: { message: 'resolution 1440p is not supported', code: 'invalid_resolution' },
   }), { status: 400, headers: { 'content-type': 'application/json' } }) })
-  await assert.rejects(client.submit('secret-key', { model: 'veo-fast', prompt: 'Test' }), error => {
+  await assert.rejects(client.submit('secret-key', { model: 'veo-3.1-fast', prompt: 'Test' }), error => {
     assert.ok(error instanceof VideoError)
     assert.equal(error.status, 400)
     assert.equal(error.code, 'upstream')
@@ -79,7 +83,7 @@ await test('HTTP errors expose bounded safe upstream reasons instead of only the
 await test('plain-text upstream details are redacted and clipped; oversized bodies are ignored', async () => {
   const plain = 'invalid image; Authorization: Bearer sk-live-abcdefghijklmnop; api_key=top-secret-123; data:image/png;base64,AAAA'
   const client = createVideoClient({ baseUrl: 'https://nikoapi.xyz', fetch: async () => new Response(plain, { status: 400, headers: { 'content-type': 'text/plain' } }) })
-  await assert.rejects(client.submit('secret-key', { model: 'veo-fast', prompt: 'Test' }), error => {
+  await assert.rejects(client.submit('secret-key', { model: 'veo-3.1-fast', prompt: 'Test' }), error => {
     assert.match(error.message, /invalid image/)
     for (const secret of ['sk-live-abcdefghijklmnop', 'top-secret-123', 'AAAA']) assert.equal(error.message.includes(secret), false)
     assert.match(error.message, /redacted|omitted/)
@@ -87,7 +91,7 @@ await test('plain-text upstream details are redacted and clipped; oversized bodi
   })
 
   const huge = createVideoClient({ baseUrl: 'https://nikoapi.xyz', fetch: async () => new Response(`reason:${'x'.repeat(MAX_UPSTREAM_ERROR_BYTES + 32)}`, { status: 400, headers: { 'content-type': 'text/plain' } }) })
-  await assert.rejects(huge.submit('secret-key', { model: 'veo-fast', prompt: 'Test' }), error => {
+  await assert.rejects(huge.submit('secret-key', { model: 'veo-3.1-fast', prompt: 'Test' }), error => {
     assert.equal(error.message, 'video service returned HTTP 400')
     assert.ok(error.message.length < 100)
     return true
@@ -96,7 +100,7 @@ await test('plain-text upstream details are redacted and clipped; oversized bodi
 
 await test('success-status error envelopes retain their safe reason', async () => {
   const client = createVideoClient({ baseUrl: 'https://nikoapi.xyz', fetch: async () => new Response(JSON.stringify({ success: false, message: 'The selected model is unavailable' }), { status: 200 }) })
-  await assert.rejects(client.submit('secret-key', { model: 'veo-fast', prompt: 'Test' }), error => /selected model is unavailable/.test(error.message))
+  await assert.rejects(client.submit('secret-key', { model: 'veo-3.1-fast', prompt: 'Test' }), error => /selected model is unavailable/.test(error.message))
 })
 
 await test('video status preserves upstream failure reason and maps task to failed', async () => {
@@ -123,7 +127,7 @@ await test('video task with missing upstream ID is marked submission-unknown wit
     if (String(url).endsWith('/v1/videos')) return new Response(JSON.stringify({ data: { status: 'queued' } }), { status: 200 })
     return new Response(JSON.stringify({ data: [] }), { status: 200 })
   } })
-  await assert.rejects(client.submit('secret-key', { model: 'm', prompt: 'x' }), error => error.code === 'submission_unknown')
+  await assert.rejects(client.submit('secret-key', { model: 'veo-3.1-fast', prompt: 'x' }), error => error.code === 'submission_unknown')
   assert.equal(calls.filter(row => row.init.method === 'POST').length, 1)
 })
 
