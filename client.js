@@ -33,7 +33,7 @@ window.__ModuleLoader__.load({
       registered: '已接入 {count} 个模型项', registrationFailed: '模型接入失败：{message}', saved: '已保存',
       unregistered: '尚未接入模型', registerAgain: '重新接入已保存模型', removeRegistration: '移除已接入模型',
       selected: '已选择', enabled: '已启用', disabled: '已禁用', expired: '已过期', exhausted: '已耗尽', unknown: '未知',
-      failed: '操作失败：{message}', failureDiagnostic: '诊断：{method} · {type} · {code}',
+      failed: '操作失败：{message}', rateLimited: 'NikoAPI 请求已限流，请稍后再试。', rateLimitedKey: 'NikoAPI 对 Key #{keyId} 的请求已限流，请稍后再试。', rateLimitedWait: 'NikoAPI 请求已限流，请等待 {seconds} 秒后再试。', rateLimitedKeyWait: 'NikoAPI 对 Key #{keyId} 的请求已限流，请等待 {seconds} 秒后再试。', keyRequestNetwork: 'NikoAPI 网络请求失败：{message}', keyRequestNetworkKey: '读取 Key #{keyId} 时 NikoAPI 网络请求失败：{message}', keyRequestTimeout: 'NikoAPI 请求超时：{message}', keyRequestTimeoutKey: '读取 Key #{keyId} 时 NikoAPI 请求超时：{message}', keyConfirmPending: '正在确认 Key；如遇临时限流，会自动等待并重试。', removedKeysNotice: '已自动移除远端已删除或不可用的 Key：{keys}', failureDiagnostic: '诊断：{method} · {type} · {code}',
       unavailable: 'NikoAPI 服务暂不可用，请刷新或重启 DSH 后重试。',
       costPlugin: '费用插件', costReady: '已安装 · 服务可用', costMissing: '未启用或服务不可用',
       costMissingHint: 'dsh-cost-meter 尚不可用，无法建立联动。', costUnsupported: '费用插件缺少所需接口。',
@@ -79,7 +79,7 @@ window.__ModuleLoader__.load({
       registered: '{count} model entries connected', registrationFailed: 'Model connection failed: {message}', saved: 'Saved',
       unregistered: 'No models connected yet', registerAgain: 'Reconnect saved models', removeRegistration: 'Remove connected models',
       selected: 'Selected', enabled: 'Enabled', disabled: 'Disabled', expired: 'Expired', exhausted: 'Exhausted', unknown: 'Unknown',
-      failed: 'Failed: {message}', failureDiagnostic: 'Diagnostic: {method} · {type} · {code}',
+      failed: 'Failed: {message}', rateLimited: 'NikoAPI request was rate-limited. Try again later.', rateLimitedKey: 'NikoAPI request for Key #{keyId} was rate-limited. Try again later.', rateLimitedWait: 'NikoAPI request was rate-limited. Wait {seconds} seconds before trying again.', rateLimitedKeyWait: 'NikoAPI request for Key #{keyId} was rate-limited. Wait {seconds} seconds before trying again.', keyRequestNetwork: 'NikoAPI network request failed: {message}', keyRequestNetworkKey: 'NikoAPI request for Key #{keyId} failed: {message}', keyRequestTimeout: 'NikoAPI request timed out: {message}', keyRequestTimeoutKey: 'NikoAPI request for Key #{keyId} timed out: {message}', keyConfirmPending: 'Confirming Keys; temporary rate limits are waited out and retried automatically.', removedKeysNotice: 'Removed deleted or unavailable remote Keys: {keys}', failureDiagnostic: 'Diagnostic: {method} · {type} · {code}',
       unavailable: 'NikoAPI is unavailable. Refresh or restart DSH and try again.',
       costPlugin: 'Cost plugin', costReady: 'Installed · service available', costMissing: 'Not enabled or service unavailable',
       costMissingHint: 'dsh-cost-meter is unavailable; a link cannot be established.', costUnsupported: 'The cost plugin lacks the required API.',
@@ -129,6 +129,8 @@ window.__ModuleLoader__.load({
       if (result?.ok === true) return result.data
       const error = new Error(result?.error?.message ?? t('unavailable'))
       error.code = result?.error?.code
+      if (Number.isSafeInteger(result?.error?.retryAfterSeconds) && result.error.retryAfterSeconds > 0) error.retryAfterSeconds = result.error.retryAfterSeconds
+      if (Number.isSafeInteger(result?.error?.keyId) && result.error.keyId > 0) error.keyId = result.error.keyId
       const diagnostic = result?.error?.diagnostic
       if (typeof diagnostic?.method === 'string' && /^[a-z][A-Za-z0-9]{0,39}$/.test(diagnostic.method)
         && typeof diagnostic.errorType === 'string' && /^[A-Za-z][A-Za-z0-9_.-]{0,39}$/.test(diagnostic.errorType)
@@ -217,6 +219,7 @@ window.__ModuleLoader__.load({
       const [tab, setTab] = React.useState('keys')
       const [info, setInfo] = React.useState(null)
       const [busy, setBusy] = React.useState(false)
+      const [keyConfirmPending, setKeyConfirmPending] = React.useState(false)
       const [error, setError] = React.useState('')
       const [notice, setNotice] = React.useState('')
       const [modelSnapshot, setModelSnapshot] = React.useState(null)
@@ -229,7 +232,20 @@ window.__ModuleLoader__.load({
         try { return await work() }
         catch (failure) {
           if (mounted.current && failure?.name !== 'AbortError') {
-            const message = t('failed', { message: failure.message })
+            const keyId = Number.isSafeInteger(failure.keyId) && failure.keyId > 0 ? failure.keyId : null
+            const hasRetryAfter = Number.isSafeInteger(failure.retryAfterSeconds) && failure.retryAfterSeconds > 0
+            const values = { keyId, seconds: hasRetryAfter ? failure.retryAfterSeconds : '', message: failure.message ?? '' }
+            let message
+            if (failure.code === 'rate_limited') {
+              const keySuffix = keyId === null ? '' : 'Key'
+              const waitSuffix = hasRetryAfter ? 'Wait' : ''
+              message = t(`rateLimited${keySuffix}${waitSuffix}`, values)
+            } else if (failure.code === 'network' || failure.code === 'timeout') {
+              const kind = failure.code === 'network' ? 'Network' : 'Timeout'
+              message = t(keyId === null ? `keyRequest${kind}` : `keyRequest${kind}Key`, values)
+            } else {
+              message = t('failed', { message: failure.message })
+            }
             const details = failure.diagnostic ? t('failureDiagnostic', failure.diagnostic) : ''
             setError(details ? `${message}（${details}）` : message)
           }
@@ -241,15 +257,23 @@ window.__ModuleLoader__.load({
       React.useEffect(() => { void run(reload) }, [reload, run])
       const preview = async keys => {
         const result = await run(async () => {
-          const selected = await call('selectKeys', { keys })
-          if (selected.failed?.length) throw new Error(selected.failed.map(row => `${row.name}: ${row.message}`).join('；'))
-          setInfo(selected)
-          if (keys.length === 0) { setModelSnapshot(null); return { cleared: true } }
-          return call('previewModels', { force: true })
+          const isKeyConfirmation = keys.length > 0
+          if (isKeyConfirmation) setKeyConfirmPending(true)
+          try {
+            const selected = await call('selectKeys', { keys })
+            if (selected.failed?.length) throw new Error(selected.failed.map(row => `${row.name}: ${row.message}`).join('；'))
+            setInfo(selected)
+            const removedKeys = selected.removedKeys ?? []
+            if (keys.length === 0 || selected.connection.keys.length === 0) { setModelSnapshot(null); return { cleared: true, removedKeys } }
+            return { ...(await call('previewModels', { modelsOnly: true })), removedKeys }
+          } finally {
+            if (isKeyConfirmation) setKeyConfirmPending(false)
+          }
         })
         if (!result) return
-        if (result.cleared) { setNotice(t('saved')); return }
+        if (result.cleared) { setNotice(result.removedKeys.length ? t('removedKeysNotice', { keys: result.removedKeys.map(key => key.name).join('、') }) : t('saved')); return }
         setModelSnapshot(result); setTab('models')
+        if (result.removedKeys.length) setNotice(t('removedKeysNotice', { keys: result.removedKeys.map(key => key.name).join('、') }))
       }
       const tabs = [['keys', 'tabKeys'], ['models', 'tabModels'], ['cost', 'tabCost'], ['image', 'tabImage']]
       return h('div', { className: 'nk-root', 'data-nikoapi-ui': 'multi-key-groups' }, h('style', null, CSS),
@@ -259,7 +283,7 @@ window.__ModuleLoader__.load({
         notice ? h('div', { className: 'nk-success', role: 'status' }, notice) : null,
         !info ? h('div', { className: 'nk-muted' }, busy ? t('loading') : t('unavailable'))
           : h('div', { role: 'tabpanel', className: 'nk-stack' }, tab === 'keys'
-            ? h(KeysTab, { info, busy, run, setInfo, setNotice, onPreview: preview, invalidate: () => setModelSnapshot(null) })
+            ? h(KeysTab, { info, busy, keyConfirmPending, run, setInfo, setNotice, onPreview: preview, invalidate: () => setModelSnapshot(null) })
             : tab === 'models' ? h(ModelsTab, { info, busy, run, setInfo, setNotice, snapshot: modelSnapshot, setSnapshot: setModelSnapshot })
               : tab === 'cost' ? h(CostTab, { info, busy, run, setInfo, setNotice })
                 : h(GenerationTab, { info, busy, run, setInfo, setNotice })),
@@ -551,14 +575,18 @@ window.__ModuleLoader__.load({
     }
     function keysFromCache(info) {
       const rows = new Map((info.keyDirectory?.keys ?? []).map(key => [key.id, key]))
-      for (const key of info.connection.keys ?? []) rows.set(key.id, { ...rows.get(key.id), ...key })
+      for (const key of info.connection.keys ?? []) {
+        if (info.keyDirectory?.complete === true && !rows.has(key.id)) continue
+        rows.set(key.id, { ...rows.get(key.id), ...key })
+      }
       return [...rows.values()]
     }
-    function KeysTab({ info, busy, run, setInfo, setNotice, onPreview, invalidate }) {
+    function KeysTab({ info, busy, keyConfirmPending, run, setInfo, setNotice, onPreview, invalidate }) {
       const [keys, setKeys] = React.useState(() => keysFromCache(info))
       const [groups, setGroups] = React.useState(() => info.keyDirectory?.groups ?? [])
       const [query, setQuery] = React.useState('')
       const [selected, setSelected] = React.useState(() => new Set((info.connection.keys ?? []).map(key => key.id)))
+      const selectedKeySignature = (info.connection.keys ?? []).map(key => key.id).join(',')
       const [editing, setEditing] = React.useState(false)
       const [token, setToken] = React.useState('')
       const [writeBlocked, setWriteBlocked] = React.useState(false)
@@ -571,21 +599,29 @@ window.__ModuleLoader__.load({
         setSelected(new Set(data.selectedKeys.map(key => key.id)))
       }
       const load = React.useCallback(async () => {
-        const data = await call('listKeys', { force: true }); accept(data); setInfo(await call('describe')); return data
-      }, [setInfo])
+        const data = await call('listKeys', { force: true }); accept(data); setInfo(await call('describe'))
+        if (data.removedKeys?.length) setNotice(t('removedKeysNotice', { keys: data.removedKeys.map(key => key.name).join('、') }))
+        return data
+      }, [setInfo, setNotice])
       React.useEffect(() => {
         const directory = info.keyDirectory
         setKeys(keysFromCache(info))
         setGroups(directory?.groups ?? [])
         setLoaded(directory?.complete === true)
       }, [info.keyDirectory, info.connection.keys])
+      React.useEffect(() => {
+        setSelected(new Set((info.connection.keys ?? []).map(key => key.id)))
+      }, [selectedKeySignature])
       const connect = async () => {
         const result = await run(async () => {
           const credential = token; setToken('')
           const data = await call('connect', { managementToken: credential, url: siteOrigin }); accept(data); setWriteBlocked(false)
-          const fresh = await call('describe'); setInfo(fresh); invalidate(); return fresh
+          const fresh = await call('describe'); setInfo(fresh); invalidate()
+          if (data.removedKeys?.length) setNotice(t('removedKeysNotice', { keys: data.removedKeys.map(key => key.name).join('、') }))
+          else setNotice(t('saved'))
+          return fresh
         })
-        if (result) { setEditing(false); setNotice(t('saved')) }
+        if (result) setEditing(false)
       }
       const visible = keys.filter(key => key.name.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
       const eligible = visible.filter(isSelectable)
@@ -618,6 +654,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'nk-note' }, info.keyDirectory?.at ? t('keyCacheAt', { time: new Date(info.keyDirectory.at).toLocaleString() }) : t('keyCacheEmpty')),
          writeBlocked ? h('div', { className: 'nk-warn' }, t('writeDenied')) : null,
         !loaded && busy ? h('div', { className: 'nk-muted' }, t('loading')) : null,
+         keyConfirmPending ? h('div', { className: 'nk-muted', role: 'status', 'aria-live': 'polite', 'aria-atomic': true }, t('keyConfirmPending')) : null,
         h('div', { className: 'nk-list' }, visible.length ? visible.map(key => h('div', { key: key.id, className: 'nk-key', 'data-selected': selected.has(key.id), 'data-key-id': key.id },
           h(SelectCheckbox, { checked: selected.has(key.id), disabled: busy || !isSelectable(key) && !selected.has(key.id), 'aria-label': t('selectKey', { name: key.name }), onChange: () => toggle(key.id) }),
           h('div', { className: 'nk-key-body' }, h('div', { className: 'nk-row' }, h('div', { className: 'nk-strong nk-grow' }, key.name), badge(t(key.status in zh ? key.status : 'unknown'))),

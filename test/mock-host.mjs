@@ -106,7 +106,9 @@ export async function startMockHost(baseUrl, initialState, options = {}) {
     effect(fn) { const dispose = fn(); if (dispose) cleanup.push(dispose); return dispose },
     logger: { warn() {} },
   }
-  apply(ctx, { baseUrl })
+  let keyTime = 0
+  const timing = options.keyRequestTiming ?? { now: () => keyTime, wait: async ms => { keyTime += ms } }
+  apply(ctx, { baseUrl }, timing)
   if (!handler) throw new Error('mock host did not register NikoAPI endpoint')
   const server = createServer(handler)
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
@@ -124,6 +126,13 @@ export async function startMockHost(baseUrl, initialState, options = {}) {
     if (stopped) return
     stopped = true
     for (const dispose of cleanup.reverse()) dispose?.()
+  }
+  function localQuote(provider, model, usage, atMs) {
+    const raw = calculators.get(`${provider}:${model}`)?.calculate({ provider, model, usage, atMs })
+    if (!raw) return null
+    const normalizedUsage = Object.fromEntries(['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning'].map(key => [key, usage?.[key] ?? 0]))
+    return { version: 1, atMs, currency: raw.currency, total: raw.total, breakdown: raw.breakdown ?? {}, context: raw.context ?? {}, usage: normalizedUsage,
+      fx: { USD: 1, CNY: 7.2, EUR: 0.92 } }
   }
   return {
     url, home, providers: providerConfig.providers, secrets, calculators, stats, ledger, call,
@@ -152,7 +161,7 @@ export async function startMockHost(baseUrl, initialState, options = {}) {
     async readState() { return JSON.parse(await readFile(file, 'utf8')) },
     quote(provider, model, usage, atMs = Date.now()) {
       if (options.calculatorApi) return options.calculatorApi.quoteUsage(ledger, provider, model, usage, atMs, meterConfig)
-      return calculators.get(`${provider}:${model}`)?.calculate({ provider, model, usage, atMs }) ?? null
+      return localQuote(provider, model, usage, atMs)
     },
     stopPlugin,
     async close() {

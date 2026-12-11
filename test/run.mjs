@@ -390,7 +390,7 @@ try {
       assert.equal(host.providers['nikoapi-12-responses'], undefined)
       assert.equal(host.providers['nikoapi-12-gemini'], undefined)
       assert.equal(host.providers.openai.displayName, 'OpenAI', 'foreign providers stay intact')
-      assert.equal(await host.secrets.has('NIKOAPI_API_KEY_11'), false)
+      assert.equal(await host.secrets.has('NIKOAPI_API_KEY_11'), true, 'clearing selection retains the cached Key credential')
       assert.equal([...host.calculators.keys()].some(route => route.startsWith('nikoapi-11:')), false)
       assert.equal([...host.calculators.keys()].some(route => route.startsWith('nikoapi-12:')), false)
     } finally { await host.close() }
@@ -629,6 +629,271 @@ try {
       await host.close()
       mock.setModels(MODEL_KEY, originalModels)
     }
+  })
+
+  const testKeyClock = () => {
+    let at = 0
+    const waits = []
+    return { now: () => at, waits, wait: async ms => { waits.push(ms); at += ms } }
+  }
+
+  await test('light model preview loads only models and a later full preview still loads pricing and usage', async () => {
+    const site = await startMockNiko()
+    const initial = { ...emptyState(), selectedKeys: [boundKey], keyDirectory }
+    const host = await startMockHost(site.origin, initial, { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY]], costMeterAvailable: false })
+    try {
+      const light = await host.call('previewModels', { modelsOnly: true })
+      assert.equal(light.body.ok, true, JSON.stringify(light.body))
+      assert.deepEqual([...site.requests], [['/v1/models', 1]], 'a cold light preview makes only the model request')
+      assert.equal(light.body.data.keys[0].usage, null)
+
+      const full = await host.call('previewModels')
+      assert.equal(full.body.ok, true, JSON.stringify(full.body))
+      assert.equal(site.requests.get('/v1/models'), 1, 'the full preview reuses the fresh model list')
+      assert.equal(site.requests.get('/api/pricing'), 1, 'the full preview still loads account pricing')
+      assert.equal(site.requests.get('/api/usage/token/'), 1, 'the full preview still loads Key usage')
+      assert.ok(full.body.data.keys[0].usage)
+    } finally { await Promise.all([host.close(), site.close()]) }
+  })
+
+  await test('Key confirmation reuses the fresh directory and unchanged per-Key models', async () => {
+    const initial = { ...emptyState(), selectedKeys: [boundKey], keyDirectory }
+    const host = await startMockHost(mock.origin, initial, { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY], ['NIKOAPI_API_KEY_12', SECOND_MODEL_KEY]] })
+    try {
+      await host.call('listKeys', { force: true })
+      const listBefore = mock.requests.get('/api/token/') ?? 0
+      const groupsBefore = mock.requests.get('/api/token/auto-groups') ?? 0
+      const modelsBefore = mock.requests.get('/v1/models') ?? 0
+      const usageBefore = mock.requests.get('/api/usage/token/') ?? 0
+      await host.call('previewModels', { force: true })
+      const modelsWarm = mock.requests.get('/v1/models') ?? 0
+      const usageWarm = mock.requests.get('/api/usage/token/') ?? 0
+      const pricingWarm = mock.requests.get('/api/pricing') ?? 0
+      const statusWarm = mock.requests.get('/api/status') ?? 0
+      assert.equal(modelsWarm - modelsBefore, 1, 'initial preview loads the already selected Key')
+      assert.equal(usageWarm - usageBefore, 1, 'initial preview loads its usage once')
+
+      const savedRevealBefore = mock.requests.get('/api/token/11/key') ?? 0
+      const saved = await host.call('selectKeys', { keys: [{ id: 11 }] })
+      assert.equal(saved.body.ok, true, JSON.stringify(saved.body))
+      assert.equal((mock.requests.get('/api/token/') ?? 0) - listBefore, 0, 'confirming a saved Key reuses the fresh directory')
+      assert.equal((mock.requests.get('/api/token/11/key') ?? 0) - savedRevealBefore, 0, 'a saved Key secret is not read again')
+
+      const revealBefore = mock.requests.get('/api/token/12/key') ?? 0
+      const selected = await host.call('selectKeys', { keys: [{ id: 11 }, { id: 12 }] })
+      assert.equal(selected.body.ok, true, JSON.stringify(selected.body))
+      assert.equal((mock.requests.get('/api/token/') ?? 0) - listBefore, 0, 'adding a new Key reuses the directory refreshed seconds ago')
+      assert.equal((mock.requests.get('/api/token/auto-groups') ?? 0) - groupsBefore, 0, 'confirmation does not load auto groups')
+      assert.equal((mock.requests.get('/api/token/12/key') ?? 0) - revealBefore, 0, 'a Key with an already-cached secret is reused without revealing again')
+      const preview = await host.call('previewModels')
+      assert.equal(preview.body.ok, true, JSON.stringify(preview.body))
+      assert.equal((mock.requests.get('/api/token/') ?? 0) - listBefore, 0, 'normal preview does not refresh the Key directory again')
+      assert.equal((mock.requests.get('/api/token/auto-groups') ?? 0) - groupsBefore, 0, 'normal preview does not refresh group metadata')
+      assert.equal((mock.requests.get('/api/pricing') ?? 0) - pricingWarm, 0, 'normal preview reuses the authenticated pricing table')
+      assert.equal((mock.requests.get('/api/status') ?? 0) - statusWarm, 0, 'normal preview reuses site status')
+      assert.equal((mock.requests.get('/v1/models') ?? 0) - modelsWarm, 1, 'preview fetches only the newly selected Key model list')
+      assert.equal((mock.requests.get('/api/usage/token/') ?? 0) - usageWarm, 1, 'preview fetches only the newly selected Key usage')
+    } finally { await host.close() }
+  })
+
+  await test('Key confirmation with a cold cache lists Keys then reveals once, without loading auto groups', async () => {
+    const site = await startMockNiko()
+    const initial = { ...emptyState(), keyDirectory: { ...keyDirectory, autoGroups: ['default'], autoGroupLimit: 1 } }
+    const host = await startMockHost(site.origin, initial, { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL]] })
+    try {
+      const selected = await host.call('selectKeys', { keys: [{ id: 11 }] })
+      assert.equal(selected.body.ok, true, JSON.stringify(selected.body))
+      assert.deepEqual([...site.requests], [['/api/token/', 1], ['/api/token/11/key', 1]])
+      assert.deepEqual(selected.body.data.keyDirectory.autoGroups, ['default'], 'confirmation preserves the saved group options')
+      assert.equal(selected.body.data.keyDirectory.autoGroupLimit, 1)
+
+      const refreshed = await host.call('listKeys', { force: true })
+      assert.equal(refreshed.body.ok, true, JSON.stringify(refreshed.body))
+      assert.equal(site.requests.get('/api/token/auto-groups'), 1, 'explicit list refresh still loads the group picker options')
+      assert.deepEqual(refreshed.body.data.autoGroups, ['default', 'vip'])
+      assert.equal(refreshed.body.data.autoGroupLimit, 2)
+    } finally { await Promise.all([host.close(), site.close()]) }
+  })
+
+  await test('one Key confirmation recovers from a transient directory NETWORK failure', async () => {
+    const clock = testKeyClock(), calls = []
+    const site = await startMockNiko({ onRequest: (method, path) => calls.push({ method, path, at: clock.now() }) })
+    site.failNetwork('/api/token/', 1)
+    const host = await startMockHost(site.origin, emptyState(), { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL]], costMeterAvailable: false,
+      keyRequestTiming: { now: clock.now, wait: clock.wait } })
+    try {
+      const selected = await host.call('selectKeys', { keys: [{ id: 12 }] })
+      assert.equal(selected.body.ok, true, JSON.stringify(selected.body))
+      assert.equal(site.requests.get('/api/token/'), 2, 'the failed directory page is retried within the same click')
+      assert.equal(site.requests.get('/api/token/12/key'), 1, 'successful directory recovery proceeds to exactly one reveal')
+      assert.deepEqual(selected.body.data.connection.keys.map(key => key.id), [12])
+      assert.equal(host.secrets.has('NIKOAPI_API_KEY_12'), true, 'the recovered click stores the revealed Key')
+      assert.deepEqual(calls.filter(row => row.path === '/api/token/').map(row => row.method), ['GET', 'GET'])
+    } finally { await Promise.all([host.close(), site.close()]) }
+  })
+
+  await test('one Key confirmation honors Retry-After: 14 and does not reread saved or staged Keys', async () => {
+    const clock = testKeyClock(), calls = [], endpoint = '/api/token/13/key'
+    let site, reveal13 = 0
+    site = await startMockNiko({ retryAfter: '14', onRequest: (method, path) => {
+      calls.push({ method, path, at: clock.now() })
+      if (path === endpoint) {
+        reveal13++
+        if (reveal13 === 1) site.rateLimited.add(endpoint)
+        else site.rateLimited.delete(endpoint)
+      }
+    } })
+    const initial = { ...emptyState(), selectedKeys: [boundKey], keyDirectory }
+    const host = await startMockHost(site.origin, initial, { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY]], costMeterAvailable: false,
+      keyRequestTiming: { now: clock.now, wait: clock.wait } })
+    try {
+      const selected = await host.call('selectKeys', { keys: [{ id: 11 }, { id: 12 }, { id: 13 }] })
+      assert.equal(selected.body.ok, true, JSON.stringify(selected.body))
+      assert.deepEqual(selected.body.data.connection.keys.map(key => key.id), [11, 12, 13])
+      assert.equal(site.requests.get('/api/token/11/key') ?? 0, 0, 'the already-saved Key is never revealed again')
+      assert.equal(site.requests.get('/api/token/12/key') ?? 0, 1, 'a successful staged Key is not reread')
+      assert.equal(site.requests.get(endpoint) ?? 0, 2, 'the 429 reveal is retried once and then succeeds')
+      const retries = calls.filter(row => row.path === endpoint)
+      assert.ok(retries[1].at - retries[0].at >= 14_000, 'the retry waits for the server Retry-After interval')
+      assert.equal(host.secrets.has('NIKOAPI_API_KEY_12'), true)
+      assert.equal(host.secrets.has('NIKOAPI_API_KEY_13'), true)
+    } finally { await Promise.all([host.close(), site.close()]) }
+  })
+
+  await test('persistent Key reveal HTTP 429 is bounded, explicit, and leaves selection unchanged', async () => {
+    const clock = testKeyClock(), site = await startMockNiko({ retryAfter: '14', onRequest: () => {} })
+    const initial = { ...emptyState(), selectedKeys: [boundKey], keyDirectory }
+    const host = await startMockHost(site.origin, initial, { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY]], costMeterAvailable: false,
+      keyRequestTiming: { now: clock.now, wait: clock.wait } })
+    const endpoint = '/api/token/12/key'
+    try {
+      assert.equal((await host.call('listKeys', { force: true })).body.ok, true)
+      const previousState = await host.readState()
+      site.requests.clear()
+      site.rateLimited.add(endpoint)
+      const result = await host.call('selectKeys', { keys: [{ id: 11 }, { id: 12 }] })
+      assert.equal(result.body.ok, false)
+      assert.equal(result.body.error.code, 'rate_limited')
+      assert.match(result.body.error.message, /HTTP 429/)
+      assert.match(result.body.error.message, /Key #12/)
+      assert.ok(Number.isSafeInteger(result.body.error.retryAfterSeconds) && result.body.error.retryAfterSeconds > 0,
+        'the wire error includes a positive retryAfterSeconds value')
+      assert.equal(result.body.error.keyId, 12, 'the wire error identifies the limited Key')
+      const attempts = site.requests.get(endpoint) ?? 0
+      assert.ok(attempts >= 1 && attempts <= 3, `persistent 429 should stop after at most three attempts (got ${attempts})`)
+      assert.deepEqual(await host.readState(), previousState, 'failed reveals do not commit directory or selection state')
+      assert.deepEqual((await host.call('describe')).body.data.connection.keys.map(key => key.id), [11])
+      assert.equal(host.secrets.has('NIKOAPI_API_KEY_11'), true)
+      assert.equal(host.secrets.has('NIKOAPI_API_KEY_12'), false)
+    } finally { await Promise.all([host.close(), site.close()]) }
+  })
+
+  await test('long Retry-After does not wait unboundedly or probe early on the next click', async () => {
+    const clock = testKeyClock(), site = await startMockNiko({ retryAfter: '3600', onRequest: () => {} })
+    const initial = { ...emptyState(), selectedKeys: [boundKey], keyDirectory }
+    const host = await startMockHost(site.origin, initial, { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY]], costMeterAvailable: false,
+      keyRequestTiming: { now: clock.now, wait: clock.wait } })
+    const endpoint = '/api/token/12/key'
+    try {
+      assert.equal((await host.call('listKeys', { force: true })).body.ok, true)
+      site.requests.clear()
+      site.rateLimited.add(endpoint)
+      const first = await host.call('selectKeys', { keys: [{ id: 11 }, { id: 12 }] })
+      assert.equal(first.body.error.code, 'rate_limited')
+      assert.ok(Number.isSafeInteger(first.body.error.retryAfterSeconds) && first.body.error.retryAfterSeconds > 3_000,
+        'the original long cooldown is exposed instead of being shortened')
+      const waited = clock.waits.reduce((sum, ms) => sum + ms, 0)
+      assert.ok(waited <= 65_000, `long Retry-After must stop within the recovery wait budget (waited ${waited}ms)`)
+      const firstAttempts = site.requests.get(endpoint) ?? 0
+      assert.ok(firstAttempts >= 1 && firstAttempts <= 3)
+
+      const second = await host.call('selectKeys', { keys: [{ id: 11 }, { id: 12 }] })
+      assert.equal(second.body.error.code, 'rate_limited')
+      assert.equal(site.requests.get(endpoint) ?? 0, firstAttempts, 'the next click is blocked locally until Retry-After expires')
+    } finally { await Promise.all([host.close(), site.close()]) }
+  })
+
+  await test('refresh reconciles deleted and disabled Keys without leaving stale routes', async () => {
+    const site = await startMockNiko()
+    const initial = {
+      ...emptyState(),
+      image: { ...emptyState().image, keyId: 11, model: 'image-cached', catalogues: [{ site: site.origin, keyId: 11, model: 'image-cached', at: '2026-12-09T00:00:00.000Z', models: [] }] },
+      video: { ...emptyState().video, keyId: 11, model: 'video-cached', catalogueKeyId: 11, catalogueSite: site.origin,
+        catalogues: [{ site: site.origin, keyId: 11, model: 'video-cached', at: '2026-12-09T00:00:00.000Z', models: [] }] },
+    }
+    const host = await startMockHost(site.origin, initial, { secrets: [
+      ['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY], ['NIKOAPI_API_KEY_12', SECOND_MODEL_KEY],
+      ['NIKOAPI_IMAGE_KEY_11', MODEL_KEY], ['NIKOAPI_VIDEO_KEY_11', MODEL_KEY],
+    ] })
+    try {
+      assert.equal((await host.call('connect', { managementToken: PAT_FULL })).body.ok, true)
+      assert.equal((await host.call('selectKeys', { keys: [{ id: 11 }, { id: 12 }] })).body.ok, true)
+      const preview = await host.call('previewModels', { force: true })
+      assert.equal(preview.body.ok, true, JSON.stringify(preview.body))
+      const confirmed = await host.call('confirmModels', { selections: [
+        { keyId: 11, modelIds: ['gpt-test'] }, { keyId: 12, modelIds: ['gpt-test'] },
+      ] })
+      assert.equal(confirmed.body.ok, true, JSON.stringify(confirmed.body))
+      assert.ok(host.providers['nikoapi-11'])
+      assert.ok(host.providers['nikoapi-12'])
+
+      site.deleteKey(11)
+      const refreshed = await host.call('listKeys', { force: true })
+      assert.equal(refreshed.body.ok, true, JSON.stringify(refreshed.body))
+      assert.deepEqual(refreshed.body.data.removedKeys.map(key => key.id), [11])
+      assert.deepEqual(refreshed.body.data.keys.map(key => key.id), [12, 13])
+      assert.deepEqual(refreshed.body.data.selectedKeys.map(key => key.id), [12])
+      const afterDelete = await host.call('describe')
+      assert.deepEqual(afterDelete.body.data.connection.keys.map(key => key.id), [12])
+      assert.deepEqual(afterDelete.body.data.confirmed.map(row => row.keyId), [12])
+      assert.equal(host.providers['nikoapi-11'], undefined, 'deleted Key route is removed')
+      assert.ok(host.providers['nikoapi-12'], 'unaffected Key route remains')
+      assert.equal(host.secrets.has('NIKOAPI_API_KEY_11'), false)
+      assert.equal(host.secrets.has('NIKOAPI_IMAGE_KEY_11'), false)
+      assert.equal(host.secrets.has('NIKOAPI_VIDEO_KEY_11'), false)
+      let stored = await host.readState()
+      assert.equal(stored.image.keyId, null)
+      assert.equal(stored.video.keyId, null)
+      assert.equal(stored.image.catalogues.some(row => row.keyId === 11), false)
+      assert.equal(stored.video.catalogues.some(row => row.keyId === 11), false)
+
+      site.setKeyStatus(12, 2)
+      const disabled = await host.call('listKeys', { force: true })
+      assert.equal(disabled.body.ok, true, JSON.stringify(disabled.body))
+      assert.deepEqual(disabled.body.data.removedKeys.map(key => key.id), [12])
+      assert.deepEqual(disabled.body.data.selectedKeys, [])
+      const afterDisable = await host.call('describe')
+      assert.deepEqual(afterDisable.body.data.connection.keys, [])
+      assert.equal(disabled.body.data.keys.find(key => key.id === 12).status, 'disabled')
+      assert.equal(host.providers['nikoapi-12'], undefined)
+      assert.equal(host.secrets.has('NIKOAPI_API_KEY_12'), true, 'disabled Key credential is retained')
+
+      site.setKeyStatus(12, 1)
+      assert.equal((await host.call('listKeys', { force: true })).body.ok, true)
+      const revealsBefore = site.requests.get('/api/token/12/key') ?? 0
+      const reenabled = await host.call('selectKeys', { keys: [{ id: 12 }] })
+      assert.equal(reenabled.body.ok, true, JSON.stringify(reenabled.body))
+      assert.equal((site.requests.get('/api/token/12/key') ?? 0) - revealsBefore, 0, 'reenabled Key reuses its retained credential')
+    } finally { await Promise.all([host.close(), site.close()]) }
+  })
+
+  await test('confirmation force-refreshes only when a requested Key is absent from cached directory', async () => {
+    const site = await startMockNiko()
+    site.deleteKey(11)
+    const host = await startMockHost(site.origin, emptyState(), { secrets: [
+      ['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY], ['NIKOAPI_API_KEY_12', SECOND_MODEL_KEY],
+    ] })
+    try {
+      await host.call('listKeys', { force: true })
+      const listsBefore = site.requests.get('/api/token/') ?? 0
+      const selected = await host.call('selectKeys', { keys: [{ id: 11 }, { id: 12 }] })
+      assert.equal(selected.body.ok, true, JSON.stringify(selected.body))
+      assert.deepEqual(selected.body.data.removedKeys.map(key => key.id), [11])
+      assert.deepEqual(selected.body.data.connection.keys.map(key => key.id), [12])
+      assert.equal((site.requests.get('/api/token/') ?? 0) - listsBefore, 1, 'stale selection triggers one authoritative directory refresh')
+      assert.equal(host.secrets.has('NIKOAPI_API_KEY_11'), false)
+      assert.equal(host.secrets.has('NIKOAPI_API_KEY_12'), true)
+    } finally { await Promise.all([host.close(), site.close()]) }
   })
 
   await test('changing a Key group refreshes only that Key model preview', async () => {

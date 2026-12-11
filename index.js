@@ -15,6 +15,7 @@ import { HttpError } from './lib/http.js'
 import { readFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { basename, join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { createVideoClient, normalizeSiteOrigin, normalizeVideoRequest, saveVideo } from './lib/video-client.js'
 import { priceVideoModels, estimateVideoPrice, priceFingerprint } from './lib/video-models.js'
 import { videoCapabilities } from './lib/video-capabilities.js'
@@ -34,11 +35,19 @@ const MAX_BODY_BYTES = 256 * 1024
 const UNKNOWN_TASK_MAX_AGE_MS = 24 * 60 * 60 * 1000
 const UNKNOWN_TASK_POLL_MS = 60 * 1000
 const MAX_VIDEO_BODY_BYTES = 8 * 1024 * 1024
+const KEY_REQUEST_SPACING_MS = 800
+const KEY_RATE_LIMIT_FALLBACK_MS = 30_000
+const KEY_READ_MAX_ATTEMPTS = 3
+// Shared by the directory pages and Key reads of one confirmation. Never shorten Retry-After.
+const keyRecoveryBudget = () => ({ waitLeftMs: 65_000 })
 const fail = (code, message, extra = {}) => Object.assign(new Error(message), { code, ...extra })
 const pair = (keyId, modelId) => JSON.stringify([keyId, modelId])
 const safeFailure = error => {
   if (error instanceof NikoPermissionError) return fail('scope_missing', error.message, { scope: error.scope })
-  if (error instanceof HttpError) return fail(error.code === 'UNAUTHORIZED' ? 'credential_invalid' : 'upstream', error.message)
+  if (error instanceof HttpError) {
+    if (error.status === 429) return fail('rate_limited', 'NikoAPI rate-limited the request (HTTP 429). Try again later.')
+    return fail(error.code === 'UNAUTHORIZED' ? 'credential_invalid' : 'upstream', error.message)
+  }
   if (typeof error?.code === 'string' && /^[a-z_]+$/.test(error.code)) return error
   return fail('operation_failed', 'operation failed; existing credentials and unrelated settings were not exposed')
 }
@@ -72,7 +81,7 @@ export function formatFailureDiagnostic(method, error, code) {
   return `nikoapi: ${fields.failureCode} method=${fields.operation} error=${fields.errorName} cause=${fields.causeCode}`
 }
 
-export function apply(ctx, config = {}) {
+export function apply(ctx, config = {}, { now: keyNow = () => performance.now(), wait: keyWait = (ms, signal) => delay(ms, undefined, { signal }) } = {}) {
   let origin = new URL(config.baseUrl || DEFAULT_BASE_URL).origin
   let state = emptyState()
   let preview = null
@@ -116,15 +125,21 @@ export function apply(ctx, config = {}) {
   const PRICING_TTL_MS = 5 * 60_000
   const pricingCache = new Map()
   async function pricingFor({ force = false } = {}, identity = 'pat') {
-    const cacheKey = `${origin}|${identity}`
+    const site = origin
+    const cacheKey = `${site}|${identity}`
     const hit = pricingCache.get(cacheKey)
     if (!force && hit && Date.now() - hit.at < PRICING_TTL_MS) return hit
     try {
       const credential = identity === 'anonymous' ? undefined : await requirePat()
-      const table = await niko().pricing(credential, { requireIdentity: identity === 'identity' })
+      const table = await createNikoClient({ baseUrl: site }).pricing(credential, { requireIdentity: identity === 'identity' })
       const entry = { ...table, at: Date.now(), stale: false }
-      if (pricingCache.size >= 8) pricingCache.delete(pricingCache.keys().next().value)
       pricingCache.set(cacheKey, entry)
+      // Both requests use the same management token. A verified response serves either caller.
+      if (credential !== undefined && table.authenticated) {
+        const other = identity === 'identity' ? 'pat' : 'identity'
+        pricingCache.set(`${site}|${other}`, entry)
+      }
+      while (pricingCache.size > 8) pricingCache.delete(pricingCache.keys().next().value)
       return entry
     } catch (error) {
       if (hit && !force) return { ...hit, stale: true }
@@ -135,18 +150,102 @@ export function apply(ctx, config = {}) {
   const clearPricingCache = () => pricingCache.clear()
   const KEY_DIRECTORY_TTL_MS = 60_000
   const keyDirectoryCache = new Map()
-  async function keyDirectoryFor({ force = false, site = origin } = {}) {
+  const retainedDisabledCredentials = new Set()
+  const keyRequestWindows = new Map()
+  const keyRequestAbort = new AbortController()
+  // Only for read-only directory pages, secret reveals and setup model lists. Other POSTs never enter this queue.
+  function keySetupRequest(work, { site = origin, recovery, keyId, action = 'listing Keys' } = {}) {
+    let window = keyRequestWindows.get(site)
+    if (!window) {
+      for (const [oldSite, item] of keyRequestWindows) {
+        if (!item.pending && Math.max(item.blockedUntil, item.finishedAt + KEY_REQUEST_SPACING_MS) <= keyNow()) keyRequestWindows.delete(oldSite)
+      }
+      window = { finishedAt: -Infinity, blockedUntil: -Infinity, pending: 0, tail: Promise.resolve() }
+      keyRequestWindows.set(site, window)
+    }
+    function rateLimitFailure() {
+      const seconds = Math.max(1, Math.ceil((window.blockedUntil - keyNow()) / 1000))
+      return fail('rate_limited', `NikoAPI rate-limited ${action} (HTTP 429). Try again in ${seconds} seconds.`, { retryAfterSeconds: seconds, keyId })
+    }
+    async function readWithRecovery() {
+      let retryAt = -Infinity, transportFailure
+      for (let attempt = 1; ; attempt++) {
+        const now = keyNow()
+        const retryWait = Math.max(0, Math.max(window.blockedUntil, retryAt) - now)
+        if (retryWait > 0) {
+          if (!recovery || retryWait > recovery.waitLeftMs) {
+            throw window.blockedUntil > now ? rateLimitFailure() : transportFailure
+          }
+          recovery.waitLeftMs -= retryWait
+        }
+        const earliest = Math.max(window.blockedUntil, retryAt, recovery ? window.finishedAt + KEY_REQUEST_SPACING_MS : -Infinity)
+        try {
+          while (!disposed && earliest > keyNow()) await keyWait(Math.ceil(earliest - keyNow()), keyRequestAbort.signal)
+        } catch (error) {
+          if (!disposed) throw error
+        }
+        if (disposed) throw fail('disposed', 'plugin is no longer active')
+        try {
+          const result = await work()
+          if (disposed) throw fail('disposed', 'plugin is no longer active')
+          return result
+        } catch (error) {
+          if (disposed) throw fail('disposed', 'plugin is no longer active')
+          if (!(error instanceof HttpError)) throw error
+          if (error.status === 429) {
+            const cooldown = Math.max(KEY_REQUEST_SPACING_MS, error.retryAfterMs ?? KEY_RATE_LIMIT_FALLBACK_MS)
+            window.blockedUntil = Math.max(window.blockedUntil, keyNow() + cooldown)
+            if (!recovery || attempt >= KEY_READ_MAX_ATTEMPTS) throw rateLimitFailure()
+          } else if (recovery && ((error.status === undefined && ['NETWORK', 'TIMEOUT'].includes(error.code))
+            || [500, 502, 503, 504].includes(error.status))) {
+            transportFailure = error.status === undefined || error.status === null
+              ? fail(error.code === 'TIMEOUT' ? 'timeout' : 'network', `Connection failed while ${action} (${error.code}).`, { keyId })
+              : fail('upstream', `NikoAPI temporarily returned HTTP ${error.status} while ${action}.`, { keyId })
+            if (attempt >= KEY_READ_MAX_ATTEMPTS) throw transportFailure
+            retryAt = keyNow() + KEY_REQUEST_SPACING_MS * attempt
+          } else {
+            throw error
+          }
+        } finally { window.finishedAt = keyNow() }
+      }
+    }
+    window.pending++
+    const result = window.tail.then(readWithRecovery).finally(() => { window.pending-- })
+    window.tail = result.then(() => {}, () => {})
+    return result
+  }
+  function readKeySecret(pat, keyId, site, recovery = keyRecoveryBudget()) {
+    const client = createNikoClient({ baseUrl: site, signal: keyRequestAbort.signal })
+    return keySetupRequest(() => client.revealKey(pat, keyId), { site, keyId, action: `reading Key #${keyId}`, recovery })
+  }
+  async function keyDirectoryFor({ force = false, site = origin, pat: suppliedPat, requiredIds = [], recovery } = {}) {
     const hit = keyDirectoryCache.get(site)
-    if (!force && hit && Date.now() - hit.at < KEY_DIRECTORY_TTL_MS) return hit
-    const pat = await requirePat(), client = createNikoClient({ baseUrl: site })
-    const [result, auto] = await Promise.all([client.allKeys(pat), client.autoGroups(pat).catch(() => ({ groups: [], maxCount: null }))])
-    const entry = { items: result.items.map(directoryKeyMetadata).filter(Boolean), total: result.total, complete: result.complete === true,
-      autoGroups: auto.groups, autoGroupLimit: auto.maxCount, at: Date.now() }
+    if (!force && hit && Date.now() - hit.at < KEY_DIRECTORY_TTL_MS) {
+      const enabled = new Set(hit.items.filter(key => key.status === 'enabled').map(key => key.id))
+      if (requiredIds.every(id => enabled.has(id))) return hit
+    }
+    const pat = suppliedPat ?? await requirePat(), client = createNikoClient({ baseUrl: site, signal: keyRequestAbort.signal })
+    const result = await client.allKeys(pat, { requestPage: load => keySetupRequest(load, { site, recovery }) })
+    const entry = { items: result.items.map(directoryKeyMetadata).filter(Boolean), total: result.total, complete: result.complete === true, at: Date.now() }
     if (keyDirectoryCache.size >= 8) keyDirectoryCache.delete(keyDirectoryCache.keys().next().value)
     keyDirectoryCache.set(site, entry)
     return entry
   }
-  const clearKeyDirectoryCache = (site = null) => site ? keyDirectoryCache.delete(site) : keyDirectoryCache.clear()
+  // Group-picker options are only needed by listKeys, not by Key selection or validation.
+  let autoGroupsCache = null
+  async function autoGroupsFor({ force = false } = {}) {
+    const site = origin, hit = autoGroupsCache
+    if (!force && hit?.site === site && Date.now() - hit.at < KEY_DIRECTORY_TTL_MS) return hit
+    const pat = await requirePat()
+    const auto = await createNikoClient({ baseUrl: site }).autoGroups(pat).catch(() => ({ groups: [], maxCount: null }))
+    autoGroupsCache = { ...auto, site, at: Date.now() }
+    return autoGroupsCache
+  }
+  const clearKeyDirectoryCache = (site = null) => {
+    if (site) keyDirectoryCache.delete(site)
+    else keyDirectoryCache.clear()
+    if (!site || autoGroupsCache?.site === site) autoGroupsCache = null
+  }
   const SITE_STATUS_TTL_MS = 10 * 60_000
   const siteStatusCache = new Map()
   async function siteStatusFor({ force = false, site = origin } = {}) {
@@ -158,20 +257,23 @@ export function apply(ctx, config = {}) {
     return status
   }
   const clearSiteStatusCache = (site = null) => site ? siteStatusCache.delete(site) : siteStatusCache.clear()
-  /**
-   * Per-Key usage and model lists are fetched together for each preview. Reuse them briefly;
-   * manual refresh bypasses the cache, while a group edit invalidates only the changed Key.
-   */
+  /** Model-only previews reuse the catalogue without also requesting unused quota data. */
   const MODELS_TTL_MS = 60_000
   const modelsCache = new Map()
-  async function modelPreviewFor(keyId, credential, { force = false } = {}) {
+  async function modelPreviewFor(keyId, credential, { force = false, modelsOnly = false, recovery } = {}) {
     const credentialTag = createHash('sha256').update(String(credential)).digest('hex').slice(0, 16)
     const cacheKey = `${origin}|${keyId}|${credentialTag}`
     const hit = modelsCache.get(cacheKey)
-    if (!force && hit && Date.now() - hit.at < MODELS_TTL_MS) return hit
-    const client = niko()
-    const [usage, models] = await Promise.all([client.usage(credential).catch(() => null), client.listModels(credential)])
-    const entry = { usage, models, at: Date.now() }
+    const freshModels = !force && hit && Date.now() - hit.at < MODELS_TTL_MS
+    const freshUsage = !force && hit && Date.now() - hit.usageAt < MODELS_TTL_MS
+    if (freshModels && (modelsOnly || freshUsage)) return hit
+    const client = modelsOnly ? createNikoClient({ baseUrl: origin, signal: keyRequestAbort.signal }) : niko()
+    const loadModels = () => client.listModels(credential)
+    const modelsRequest = freshModels ? hit.models : loadModels()
+    const loadUsage = !modelsOnly && !freshUsage
+    const [models, usage] = await Promise.all([modelsRequest, loadUsage ? client.usage(credential).catch(() => null) : hit?.usage ?? null])
+    const at = Date.now()
+    const entry = { models, at: freshModels ? hit.at : at, usage, usageAt: loadUsage ? at : hit?.usageAt }
     if (modelsCache.size >= 32) modelsCache.delete(modelsCache.keys().next().value)
     modelsCache.set(cacheKey, entry)
     return entry
@@ -537,6 +639,9 @@ export function apply(ctx, config = {}) {
     // Credentials and selected Keys are intentionally site-independent: changing the endpoint
     // must keep using the user's existing credentials rather than silently isolating or deleting them.
     state.site = null
+    state.keyDirectory = emptyState().keyDirectory
+    state.lastSyncedAt = null
+    retainedDisabledCredentials.clear()
     state.image = { ...state.image, models: [], catalogueSite: next, at: null }
     state.video = { ...state.video, models: [], catalogueSite: next, at: null }
     imageCatalogues.clear(); clearPricingCache(); clearKeyDirectoryCache(); clearSiteStatusCache(); clearModelsCache(); bump()
@@ -627,6 +732,10 @@ export function apply(ctx, config = {}) {
   }
   function entriesFor(keys = state.selectedKeys, confirmed = state.confirmed) {
     return protocolEntries(keys, confirmed)
+  }
+  function hasObsoleteOwnedRoutes() {
+    const desired = new Set(routeEntries(entriesFor()).map(entry => entry.providerId))
+    return state.registration.routes.some(id => !desired.has(id))
   }
   function describeRegistration() {
     const ns = providerNamespace()
@@ -861,32 +970,101 @@ export function apply(ctx, config = {}) {
     return costDescription()
   }
 
+  function trackedKeyRows() {
+    const tracked = new Map([...state.keyDirectory.keys, ...state.selectedKeys].map(row => [row.id, row]))
+    for (const id of [state.image.keyId, state.video.keyId, state.legacyKeyId]) {
+      if (id !== null && !tracked.has(id)) tracked.set(id, { id })
+    }
+    for (const entry of [...state.image.catalogues, ...state.video.catalogues]) {
+      if (entry.site === origin && !tracked.has(entry.keyId)) tracked.set(entry.keyId, { id: entry.keyId })
+    }
+    return tracked
+  }
+  async function reconcileKeyDirectory(directory, { requestedIds = [], allowDeletion = true } = {}) {
+    const tracked = trackedKeyRows()
+    const requested = new Set(requestedIds)
+    for (const id of requested) if (Number.isSafeInteger(id) && id > 0 && !tracked.has(id)) tracked.set(id, { id })
+    const fresh = new Map(directory.items.map(key => [key.id, key]))
+    const deleted = new Set(directory.complete && allowDeletion ? [...tracked.keys()].filter(id => !fresh.has(id)) : [])
+    // The numeric credential slots are shared across endpoints. A different site/account's
+    // directory can update the active list, but cannot prove that an unrelated credential was deleted.
+    const previouslyListed = new Set(state.keyDirectory.keys.map(key => key.id))
+    const obsoleteCredentials = [...deleted].filter(id => previouslyListed.has(id) || requested.has(id)
+      || state.keyDirectory.complete && state.selectedKeys.some(key => key.id === id && key.status === 'missing'))
+    const unavailable = new Set(), changedIds = [], selected = []
+    for (const key of state.selectedKeys) {
+      const next = fresh.get(key.id)
+      if (!next) {
+        if (!directory.complete || !allowDeletion) selected.push(key)
+        continue
+      }
+      if (next.status !== 'enabled') {
+        unavailable.add(key.id)
+        retainedDisabledCredentials.add(key.id)
+        continue
+      }
+      const metadata = keyMetadata(next)
+      selected.push(metadata)
+      if (keyPriceIdentity(key) !== keyPriceIdentity(metadata)) changedIds.push(key.id)
+    }
+    const removedIds = [...deleted, ...unavailable]
+    const previousRows = directory.complete ? [] : state.keyDirectory.keys.filter(key => !fresh.has(key.id))
+    const retainedTaskKeys = new Set(state.video.tasks.filter(task => task.site !== origin).map(task => task.keyId))
+    const store = credentials()
+    for (const id of obsoleteCredentials) {
+      if (!retainedTaskKeys.has(id)) {
+        await store?.unset(keyRef(id))
+        await store?.unset(videoKeyRef(id))
+      }
+      await store?.unset(imageKeyRef(id))
+      await store?.unset(legacyImageKeyRef(id, origin))
+      await store?.unset(legacyVideoKeyRef(id, origin))
+      if (id === state.legacyKeyId) await store?.unset(API_KEY_ENV)
+    }
+    if (deleted.has(state.legacyKeyId)) state.legacyKeyId = null
+    for (const name of ['image', 'video']) {
+      const section = state[name]
+      section.catalogues = section.catalogues.filter(row => row.site !== origin || !deleted.has(row.keyId))
+      if (deleted.has(section.keyId)) {
+        Object.assign(section, { keyId: null, model: '', models: [], catalogueKeyId: null, catalogueSite: origin, at: null })
+      }
+    }
+    for (const id of deleted) {
+      retainedDisabledCredentials.delete(id)
+      imageCatalogues.clear(`${origin}|${id}`)
+    }
+    const retained = new Set(selected.map(key => key.id))
+    state.selectedKeys = selected
+    state.confirmed = state.confirmed.filter(row => retained.has(row.keyId))
+    state.keyDirectory = { ...state.keyDirectory, keys: [...directory.items, ...previousRows],
+      total: directory.complete ? directory.total : Math.max(directory.total, directory.items.length + previousRows.length),
+      complete: directory.complete, at: new Date(directory.at).toISOString() }
+    for (const id of [...removedIds, ...changedIds]) clearModelsCache(id)
+    if (removedIds.length || changedIds.length) { bump(); prunePrices() }
+    return { changedIds, removedKeys: removedIds.map(id => ({ id, name: tracked.get(id)?.name ?? `#${id}`,
+      reason: deleted.has(id) ? 'deleted' : 'unavailable' })) }
+  }
+  async function persistKeyReconciliation({ changedIds, removedKeys }, { refresh = false } = {}) {
+    await save()
+    const obsoleteRoutes = hasObsoleteOwnedRoutes()
+    if (obsoleteRoutes || changedIds.length && state.registration.routes.length) await writeRoutes(entriesFor())
+    if (refresh && changedIds.length && state.confirmed.length) await previewModels({ refreshKeyIds: changedIds })
+    else if (refresh || obsoleteRoutes || removedKeys.length || changedIds.length) await syncCosts()
+  }
   async function listKeys({ force = false } = {}) {
-    const [site, directory, pricing] = await Promise.all([siteStatusFor(), keyDirectoryFor({ force }),
+    const [site, directory, auto, pricing] = await Promise.all([siteStatusFor(), keyDirectoryFor({ force }), autoGroupsFor({ force }),
       pricingFor().catch(() => ({ rows: [], groupRatio: {}, usableGroup: {}, autoGroups: [] }))])
     state.site = { version: site.version, currency: site.displayCurrency, quotaPerUnit: site.quotaPerUnit, usdExchangeRate: site.usdExchangeRate }
-    const fresh = new Map(directory.items.map(key => [key.id, key]))
-    const changedKeys = []
-    state.selectedKeys = state.selectedKeys.map(key => {
-      const next = fresh.get(key.id)
-      const metadata = next ? keyMetadata(next) : { ...key, status: 'missing' }
-      if (keyPriceIdentity(key) !== keyPriceIdentity(metadata)) changedKeys.push(key.id)
-      return metadata
-    })
-    if (changedKeys.length) {
-      bump(); prunePrices()
-      for (const keyId of changedKeys) clearModelsCache(keyId)
-      await writeRoutes(entriesFor())
-    }
     const groups = normalizeGroups({ usableGroup: pricing.usableGroup, groupRatio: pricing.groupRatio })
-    const syncedAt = new Date(directory.at).toISOString()
-    state.lastSyncedAt = syncedAt
-    state.keyDirectory = { keys: directory.items, total: directory.total, complete: directory.complete,
-      autoGroups: directory.autoGroups, autoGroupLimit: directory.autoGroupLimit, groups, groupDescriptions: groups.some(group => group.desc !== ''), at: syncedAt }
-    await save()
-    if (changedKeys.length && state.confirmed.length) await previewModels({ refreshKeyIds: changedKeys })
-    else await syncCosts()
-    return { site, ...state.keyDirectory, selectedKeys: state.selectedKeys }
+    const allowDeletion = state.keyDirectory.at !== null
+    const reconciliation = await reconcileKeyDirectory(directory, { allowDeletion })
+    state.keyDirectory.autoGroups = auto.groups
+    state.keyDirectory.autoGroupLimit = auto.maxCount
+    state.keyDirectory.groups = groups
+    state.keyDirectory.groupDescriptions = groups.some(group => group.desc !== '')
+    state.lastSyncedAt = state.keyDirectory.at
+    await persistKeyReconciliation(reconciliation, { refresh: true })
+    return { site, ...state.keyDirectory, selectedKeys: state.selectedKeys, removedKeys: reconciliation.removedKeys }
   }
   async function connect({ managementToken, url }) {
     const nextOrigin = url === undefined ? origin : normalizeSiteOrigin(url)
@@ -899,7 +1077,18 @@ export function apply(ctx, config = {}) {
     const probe = createNikoClient({ baseUrl: nextOrigin })
     await probe.listKeys(token, { size: 1 })
     if (nextOrigin !== origin) await saveSite({ url: nextOrigin })
-    if (supplied) { await credentials().set(PAT_REF, token); clearPricingCache(); clearKeyDirectoryCache(); clearModelsCache() }
+    if (supplied) {
+      const store = credentials()
+      const current = await store.resolve(PAT_REF)
+      await store.set(PAT_REF, token)
+      clearPricingCache(); clearKeyDirectoryCache(); clearModelsCache()
+      if (current?.value !== token) {
+        state.keyDirectory = emptyState().keyDirectory
+        state.lastSyncedAt = null
+        retainedDisabledCredentials.clear()
+        await save()
+      }
+    }
     bump()
     return listKeys({ force: true })
   }
@@ -912,46 +1101,84 @@ export function apply(ctx, config = {}) {
       const previous = state.selectedKeys
       state.selectedKeys = []; state.confirmed = []; state.priceSnapshots = []; state.legacyKeyId = null
       state.image = { ...state.image, keyId: null }
-      imageCatalogues.clear(); clearModelsCache()
+      imageCatalogues.clear()
       bump()
-      for (const key of previous) await store?.unset(keyRef(key.id))
-      await store?.unset(API_KEY_ENV)
       await syncCosts()
       return { ...(await describe()), failed: [] }
     }
     const pat = await requirePat()
-    const result = await niko().allKeys(pat)
-    const known = new Map(result.items.map(key => [key.id, key]))
-    const invalid = ids.find(id => !known.has(id) || known.get(id).status !== 'enabled')
-    if (invalid !== undefined) throw fail('bad_input', `Key #${invalid} is absent or not enabled; refresh the Key list`)
-    const selected = [], staged = new Map(), failed = []
+    const tracked = trackedKeyRows()
+    const configuredIds = new Set()
     for (const id of ids) {
-      try {
-        const existing = state.selectedKeys.find(key => key.id === id)
-        const configured = await store.describe(keyRef(id)).catch(() => ({ configured: false }))
-        if (configured.configured === true && existing) { selected.push(keyMetadata(known.get(id))); continue }
-        if (state.legacyKeyId === id) {
-          const legacy = await store.resolve(API_KEY_ENV)
-          if (legacy?.value) { staged.set(id, legacy.value); selected.push(keyMetadata(known.get(id))); continue }
-        }
-        staged.set(id, await niko().revealKey(pat, id))
-        selected.push(keyMetadata(known.get(id)))
-      } catch (error) { failed.push({ id, name: known.get(id).name, message: safeFailure(error).message }) }
+      const credential = await store.describe(keyRef(id)).catch(() => ({ configured: false }))
+      if (credential.configured === true) configuredIds.add(id)
     }
-    if (failed.length) throw fail('key_missing', `could not securely select every Key; selection was left unchanged (${failed.map(row => `${row.name}: ${row.message}`).join('; ')})`)
-    const previous = state.selectedKeys
-    for (const [id, secret] of staged) await store.set(keyRef(id), secret)
+    let directory, known
+    const validateDirectory = snapshot => {
+      directory = snapshot
+      known = new Map(snapshot.items.map(key => [key.id, key]))
+      if (!snapshot.complete && ids.some(id => !known.has(id))) {
+        throw fail('upstream', 'the Key directory is incomplete; refresh it before changing this selection')
+      }
+    }
+    // Reuse a fresh directory, but pace any necessary network requests before committing state.
+    const recovery = keyRecoveryBudget()
+    validateDirectory(await keyDirectoryFor({ pat, requiredIds: ids, recovery }))
+    const readyIds = new Set(), staged = new Map(), failed = []
+    let refreshedAfterNotFound = false
+    for (const id of ids) {
+      if (known.get(id)?.status !== 'enabled') continue
+      try {
+        if (!configuredIds.has(id)) {
+          const legacy = state.legacyKeyId === id ? await store.resolve(API_KEY_ENV) : null
+          staged.set(id, legacy?.value || await readKeySecret(pat, id, origin, recovery))
+        }
+        readyIds.add(id)
+      } catch (error) {
+        const failure = safeFailure(error)
+        if (['rate_limited', 'network', 'timeout', 'disposed'].includes(failure.code)) throw failure
+        if (error instanceof HttpError && error.status === 404 && !refreshedAfterNotFound) {
+          refreshedAfterNotFound = true
+          validateDirectory(await keyDirectoryFor({ pat, force: true, recovery }))
+          if (known.get(id)?.status !== 'enabled') continue
+        }
+        failed.push({ id, message: failure.message })
+      }
+    }
+    const failedKeys = ids.filter(id => known.get(id)?.status === 'enabled' && !readyIds.has(id))
+    if (failedKeys.length) {
+      const details = failedKeys.map(id => `${known.get(id).name}: ${failed.find(row => row.id === id)?.message ?? 'availability changed; refresh and retry'}`)
+      throw fail('key_missing', `could not securely read the requested Keys (${details.join('; ')})`)
+    }
+    const reconciliation = await reconcileKeyDirectory(directory, { requestedIds: ids, allowDeletion: true })
+    const removedKeys = new Map(reconciliation.removedKeys.map(row => [row.id, row]))
+    await persistKeyReconciliation(reconciliation)
+    const previous = new Map(state.selectedKeys.map(key => [key.id, key]))
+    const selected = []
+    for (const id of ids) {
+      const key = known.get(id)
+      if (key?.status !== 'enabled') {
+        if (!removedKeys.has(id)) removedKeys.set(id, { id, name: key?.name ?? tracked.get(id)?.name ?? `#${id}`,
+          reason: key ? 'unavailable' : 'deleted' })
+        continue
+      }
+      if (staged.has(id)) await store.set(keyRef(id), staged.get(id))
+      retainedDisabledCredentials.delete(id)
+      selected.push(keyMetadata(key))
+    }
+    const selectedById = new Map(selected.map(key => [key.id, key]))
     state.selectedKeys = selected
-    state.confirmed = state.confirmed.filter(row => selected.some(key => key.id === row.keyId))
+    state.confirmed = state.confirmed.filter(row => selectedById.has(row.keyId))
     state.legacyKeyId = null
-    bump(); prunePrices(); imageCatalogues.clear(); clearModelsCache()
+    bump(); prunePrices(); imageCatalogues.clear()
+    for (const [id, key] of previous) {
+      const next = selectedById.get(id)
+      if (staged.has(id) || (next && keyPriceIdentity(key) !== keyPriceIdentity(next))) clearModelsCache(id)
+    }
     if (state.registration.routes.length || state.confirmed.length) await writeRoutes(entriesFor())
     await save()
-    for (const key of previous) if (!selected.some(next => next.id === key.id)) {
-      await store.unset(keyRef(key.id))
-    }
     await syncCosts()
-    return { ...(await describe()), failed }
+    return { ...(await describe()), failed, removedKeys: [...removedKeys.values()] }
   }
   async function setGroup({ keyId, group, autoGroups, crossGroupRetry }) {
     if (!Number.isSafeInteger(keyId) || keyId <= 0 || typeof group !== 'string' || !group.trim()) throw fail('bad_input', 'invalid Key or group')
@@ -1003,19 +1230,25 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  async function previewModels({ force = false, refreshKeyIds = [] } = {}) {
+  async function previewModels({ force = false, refreshKeyIds = [], modelsOnly = false } = {}) {
     if (!force && preview) return preview
-    const freshSite = await siteStatusFor({ force })
+    const cachedSite = siteStatusCache.get(origin)?.status
+    const freshSite = modelsOnly ? cachedSite ?? {
+      version: state.site?.version ?? '', displayCurrency: state.site?.currency || 'USD',
+      quotaPerUnit: state.site?.quotaPerUnit ?? 500_000, usdExchangeRate: state.site?.usdExchangeRate ?? 1,
+    } : await siteStatusFor({ force })
     state.site = { version: freshSite.version, currency: freshSite.displayCurrency, quotaPerUnit: freshSite.quotaPerUnit, usdExchangeRate: freshSite.usdExchangeRate }
-    const table = await pricingFor({ force }, 'identity').catch(() => null)
+    const table = modelsOnly ? pricingCache.get(`${origin}|identity`) ?? pricingCache.get(`${origin}|pat`) ?? null
+      : await pricingFor({ force }, 'identity').catch(() => null)
     const refreshSet = new Set(Array.isArray(refreshKeyIds) ? refreshKeyIds.filter(Number.isSafeInteger) : [])
+    const recovery = modelsOnly ? keyRecoveryBudget() : undefined
     const currency = state.site?.currency || 'USD'
     const keys = await Promise.all(state.selectedKeys.map(async key => {
       const entry = { id: key.id, name: key.name, group: key.group, usage: null, models: [], error: '', modelsLoaded: false, priceTableLoaded: table !== null }
       try {
         if (key.status !== 'enabled') throw fail('key_missing', `Key #${key.id} is not enabled; refresh the Key list`)
         const credential = await requireKey(key.id)
-        const cached = await modelPreviewFor(key.id, credential, { force: force || refreshSet.has(key.id) })
+        const cached = await modelPreviewFor(key.id, credential, { force: force || refreshSet.has(key.id), modelsOnly, recovery })
         const { usage, models } = cached
         entry.usage = usage; entry.modelsLoaded = true
         const autoGroups = Array.isArray(key.autoGroups) && key.autoGroups.length ? key.autoGroups : (Array.isArray(table?.autoGroups) ? table.autoGroups : [])
@@ -1088,10 +1321,11 @@ export function apply(ctx, config = {}) {
     state.protocolGroups = Object.fromEntries([...protocolGroups].map(([group, values]) => [group, normalizeProtocols(values)]))
     const protocolChanged = previousConfirmed !== confirmedProtocolSignature(state.confirmed)
     if (protocolChanged && state.registration.routes.length) await writeRoutes(entriesFor())
-    preview = { keys, groups: normalizeGroups({ usableGroup: table?.usableGroup, groupRatio: table?.groupRatio }), confirmed: state.confirmed, site: state.site, at: new Date().toISOString() }
-    cachePrices(preview)
+    const snapshot = { keys, groups: normalizeGroups({ usableGroup: table?.usableGroup, groupRatio: table?.groupRatio }), confirmed: state.confirmed, site: state.site, at: new Date().toISOString() }
+    cachePrices(snapshot)
     await syncCosts({ stale: table === null || keys.some(key => !key.modelsLoaded) })
-    return { ...preview, cost: costDescription() }
+    if (!modelsOnly) preview = snapshot
+    return { ...snapshot, cost: costDescription() }
   }
   async function registerModels() {
     if (!state.confirmed.length) throw fail('models_none', 'confirm at least one model first')
@@ -1309,6 +1543,8 @@ export function apply(ctx, config = {}) {
         ctx.logger?.warn?.(formatFailureDiagnostic(operation, error, failure.code))
         sendJson(res, ['unknown_method', 'bad_input'].includes(failure.code) ? 400 : 200, { ok: false, error: {
           code: failure.code, message: failure.message, scope: failure.scope,
+          ...(Number.isSafeInteger(failure.retryAfterSeconds) && failure.retryAfterSeconds > 0 ? { retryAfterSeconds: failure.retryAfterSeconds } : {}),
+          ...(Number.isSafeInteger(failure.keyId) && failure.keyId > 0 ? { keyId: failure.keyId } : {}),
           diagnostic: { method: diagnostic.operation, errorType: diagnostic.errorName, errorCode: diagnostic.errorCode },
         } })
       }

@@ -94,7 +94,8 @@ try {
     host.emitSettingsUpdated()
     await host.flush()
     assert.equal(host.stats.registrations, 2, 'removed manual conflict permits re-registration at the next sync')
-    assert.deepEqual(host.meterConfig.customBalances, [{ label: 'Other wallet' }])
+    assert.equal(host.meterConfig.customBalances[0].label, 'Other wallet', 'foreign balances are kept first')
+    assert.equal(host.meterConfig.customBalances.filter(entry => entry.label === 'NikoAPI').length, 1, 'automatic NikoAPI balance binding is restored')
 
     host.setCostMeterAvailable(false)
     assert.equal(host.stats.disposals, 2, 'service unload disposes all calculator callbacks')

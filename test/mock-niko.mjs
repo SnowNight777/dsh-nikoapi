@@ -46,6 +46,8 @@ export async function startMockNiko(options = {}) {
   }
   const requests = new Map()
   const failures = new Set()
+  const rateLimited = new Set()
+  const networkFailures = new Map()
   const requestGates = new Map()
   function blockNext(path) {
     let start, release
@@ -65,8 +67,23 @@ export async function startMockNiko(options = {}) {
   const site = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     requests.set(url.pathname, (requests.get(url.pathname) ?? 0) + 1)
+    options.onRequest?.(req.method, url.pathname)
     const gate = requestGates.get(url.pathname)
     if (gate) { requestGates.delete(url.pathname); gate.markStarted(); await gate.wait }
+    const networkFailureCount = networkFailures.get(url.pathname) ?? 0
+    if (networkFailureCount > 0) {
+      if (networkFailureCount === 1) networkFailures.delete(url.pathname)
+      else networkFailures.set(url.pathname, networkFailureCount - 1)
+      req.socket.destroy()
+      return
+    }
+    if (rateLimited.has(url.pathname)) {
+      const headers = { 'content-type': 'text/plain' }
+      if (options.retryAfter !== undefined) headers['retry-after'] = options.retryAfter
+      res.writeHead(429, headers)
+      res.end('Too Many Requests')
+      return
+    }
     if (failures.has(url.pathname)) return send(res, 503, { success: false, message: 'synthetic upstream unavailable' })
     const token = bearer(req)
     if (url.pathname === '/api/status') return send(res, 200, { success: true, data: { version: '2026.11.06-78a1a249', quota_per_unit: 500000, quota_display_type: 'CNY', system_name: 'NikoAPI' } })
@@ -144,8 +161,15 @@ export async function startMockNiko(options = {}) {
     return send(res, 404, { success: false, message: 'not found' })
   })
   await listen(site)
-  return { origin: `http://127.0.0.1:${site.address().port}`, trapOrigin: `http://127.0.0.1:${trapPort}`, seenByTrap, groupUpdates, requests, failures, keys, models, modelCatalogs, submittedVideoPayloads, blockNext,
+  return { origin: `http://127.0.0.1:${site.address().port}`, trapOrigin: `http://127.0.0.1:${trapPort}`, seenByTrap, groupUpdates, requests, failures, rateLimited, keys, models, modelCatalogs, submittedVideoPayloads, blockNext,
     setVideoRate(value) { videoRate = value },
+    failNetwork(path, count = 1) { if (count > 0) networkFailures.set(path, count) },
+    deleteKey(id) {
+      const index = keys.findIndex(key => key.id === id)
+      if (index >= 0) keys.splice(index, 1)
+      keySecrets.delete(id)
+    },
+    setKeyStatus(id, status) { const key = keys.find(row => row.id === id); if (key) key.status = status },
     registerVideoTask(id) { videoTasks.set(id, { id, status: 'queued', params: {} }) },
     failVideoTask(id, message) { videoTasks.set(id, { id, status: 'failed', error: message, params: {} }) },
     setExpression(value) { expression = value },
