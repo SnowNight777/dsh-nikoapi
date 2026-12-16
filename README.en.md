@@ -24,7 +24,7 @@ Connect NikoAPI model Keys to DeepSeek Harness: pick Keys and models in Settings
 
 |                      |                                              |
 | -------------------- | -------------------------------------------- |
-| DSH version          | `>= 0.2.2-rc.1 < 0.3.0`                      |
+| DSH version          | `>=0.2.2-rc.1 <0.3.0-0` or `>=0.3.0-0 <0.4.0-0` (includes `0.3.0-rc.2`) |
 | Node.js              | `>= 20`                                      |
 | Runtime dependencies | none (Node built-ins and DSH Host APIs only) |
 | License              | MIT                                          |
