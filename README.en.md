@@ -127,6 +127,38 @@ Image URLs may point at public CDN hosts that change. Before downloading, the pl
 
 Every completed call reports the model used, the real cost of that image, and where it was written.
 
+## Video generation
+
+Video generation is available through conversation tools; tasks are not submitted directly from Settings. Before the first use, choose a separate video Key and default model under **Settings → NikoAPI → Video generation**. Images and videos share the default output folder and are saved in its `Images` and `Videos` subfolders.
+
+### How to use
+
+Describe the video in the conversation. The tool first shows an estimate based on the model, resolution, duration and Key group; it submits only after you confirm the cost. Finished videos are downloaded automatically and the plugin reports elapsed time; the actual charge is shown only when the site returns it.
+
+### Reference media
+
+Whether reference images, reference videos and reference audio are supported depends on the current model's capabilities. The available media types, formats, counts, sizes and duration limits follow the model capability profile and the site's limits; unsupported media is rejected rather than silently skipped. Pass absolute paths to local files; some models also accept public HTTPS URLs for reference videos.
+
+| Parameter | Purpose |
+| --- | --- |
+| `referenceImagePaths` | Reference images |
+| `referenceVideos` | Reference videos |
+| `referenceAudioPaths` | Reference audio (only on models that support it) |
+| `referenceMode` | `none`, `start_end`, `references`; models that support editing or extension also accept `edit` and `extend` |
+
+- `none`: no reference media.
+- `start_end`: one or two images used as the first and last frames; cannot be combined with reference video or audio.
+- `references`: pass image, video and/or audio references supported by the model. Multiple files keep their input order, which must be confirmed before submission.
+- `edit` / `extend`: on models that support them, pass one source video in `referenceVideos`, with optional image or audio references the model accepts; `edit` uses `ratio: "adaptive"` and smart duration (`seconds: -1`).
+
+Some models expose additional options such as `ratio`, `generateAudio`, `watermark` and smart duration (`seconds: -1`); the available durations, resolutions and billing rules depend on the model.
+
+### Task history
+
+**Video generation** in Settings shows task status, errors, cost estimates and downloaded files. Known tasks are polled automatically and downloaded when finished; monitoring resumes after a plugin restart. Tasks with an unknown submission outcome and no upstream task ID are never retried automatically, to avoid duplicate submissions.
+
+**Clear finished tasks** removes only completed or failed records and asks for confirmation first; active and unknown-outcome records are kept. Clearing records does not delete videos already downloaded.
+
 ## Credentials and privacy
 
 - The management token and model Keys live in DSH's local credential store and are written one way; the UI never echoes them.

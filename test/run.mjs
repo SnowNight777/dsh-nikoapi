@@ -14,11 +14,13 @@ import { readState, writeState, mergeState, emptyState } from '../lib/state.js'
 import { buildProviderRoute, findProvidersNamespace, groupProtocolMap, isGptModel, modelCapabilities, modelProtocols, planRoutes, registrationStatus, routeEntries, keyRef, keyRoute } from '../lib/models.js'
 import { isTrustedRequest, failureDiagnosticFields, formatFailureDiagnostic } from '../index.js'
 import { startMockHost } from './mock-host.mjs'
+import { makeMp4, makePng, makeWav } from './video-fixtures.mjs'
 import './image-tool.mjs'
 import './video-client.mjs'
 import './video-models.mjs'
 import './video-tool.mjs'
 import './video-references.mjs'
+import './video-happywan.mjs'
 
 let passed = 0
 const failures = []
@@ -1028,6 +1030,208 @@ try {
       assert.equal(cached.body.data.rows.find(row => row.id === 'veo-3.1-fast')?.priceLabel, '720p ¥0.12/次 · 1080p ¥0.12/次 · 4K ¥0.24/次')
       assert.equal(mock.requests.get('/v1/models') ?? 0, modelCalls, 're-entry should restore cache without another API request')
     } finally { await restarted.close() }
+  })
+
+  await test('video catalogue prices billing_plugin_variants rows and re-prices cached unknown rows once', async () => {
+    const patRef = 'NIKOAPI_MANAGEMENT_TOKEN'
+    const originalVideoModels = structuredClone(mock.models.get(SECOND_MODEL_KEY))
+    mock.setModels(SECOND_MODEL_KEY, [...originalVideoModels, { id: 'happywan' }])
+    const initial = { ...emptyState(), selectedKeys: [boundKey], keyDirectory, video: { ...emptyState().video } }
+    const host = await startMockHost(mock.origin, initial, { secrets: [[patRef, PAT_FULL], ['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
+    try {
+      const configured = await host.call('videoSave', { keyId: 12 })
+      assert.equal(configured.body.ok, true, JSON.stringify(configured.body))
+      const happy = configured.body.data.models.find(row => row.id === 'happywan')
+      // Key #12's group is `vip` (ratio 0.2 in the mock), so the published 0.5/0.6/0.7 become 0.10/0.12/0.14.
+      assert.equal(happy?.priceLabel, '480p ¥0.10/秒 · 720p ¥0.12/秒 · 1080p ¥0.14/秒')
+      assert.match(happy?.priceDetail ?? '', /视频生成单价 ¥0.10\/秒 \+ 参考视频单价 ¥0.10\/秒/)
+      const args = { model: 'happywan', prompt: 'A quote only, never submitted', resolution: '720p', seconds: 4, aspect: 'landscape' }
+      const quote = await host.call('videoEstimate', args)
+      assert.equal(quote.body.ok, true, JSON.stringify(quote.body))
+      // HappyWan bills short clips at five seconds even when four were requested.
+      assert.equal(quote.body.data.estimate.label, '约 ¥0.60')
+      assert.match(quote.body.data.estimate.detail, /视频生成单价 ¥0.12\/秒 × 5 秒 \+ 参考视频单价 ¥0.12\/秒 × 0 秒/)
+      assert.match(quote.body.data.estimate.detail, /最低 5 秒计费/)
+      assert.equal(quote.body.data.params.seconds, 4)
+      assert.equal(quote.body.data.params.billedSeconds, 5)
+      assert.equal(mock.requests.get('/v1/videos') ?? 0, 0, 'an estimate must not submit generation')
+      // A catalogue persisted by a previous version holds "价格未知"; the next normal read re-prices it
+      // from the cached Key model list, without re-listing Key models and without a paid request.
+      await host.flush()
+      const stored = await host.readState()
+      await host.stopPlugin()
+      for (const entry of stored.video.catalogues) for (const row of entry.models) if (row.id === 'happywan') row.priceLabel = '价格未知'
+      const restarted = await startMockHost(mock.origin, stored, { secrets: [[patRef, PAT_FULL], ['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
+      try {
+        const modelsBefore = mock.requests.get('/v1/models') ?? 0
+        const models = await restarted.call('videoModels')
+        assert.equal(models.body.ok, true, JSON.stringify(models.body))
+        assert.equal(models.body.data.rows.find(row => row.id === 'happywan')?.priceLabel, '480p ¥0.10/秒 · 720p ¥0.12/秒 · 1080p ¥0.14/秒')
+        assert.equal(mock.requests.get('/v1/models') ?? 0, modelsBefore, 're-pricing cached rows must not re-list Key models')
+        assert.equal((await restarted.readState()).video.models.find(row => row.id === 'happywan')?.priceLabel, '480p ¥0.10/秒 · 720p ¥0.12/秒 · 1080p ¥0.14/秒', 'the re-priced catalogue is persisted')
+        const pricingAfterReprice = mock.requests.get('/api/pricing') ?? 0
+        const cached = await restarted.call('videoModels')
+        assert.equal(cached.body.ok, true)
+        assert.equal(cached.body.data.rows.find(row => row.id === 'happywan')?.priceLabel, '480p ¥0.10/秒 · 720p ¥0.12/秒 · 1080p ¥0.14/秒')
+        assert.equal(mock.requests.get('/api/pricing') ?? 0, pricingAfterReprice, 'a priced catalogue is served from cache again')
+      } finally { await restarted.close() }
+      // A temporary price-table outage must not blank the cached labels.
+      const offlineState = structuredClone(stored)
+      for (const entry of offlineState.video.catalogues) for (const row of entry.models) if (row.id === 'happywan') row.priceLabel = '价格未知'
+      mock.failures.add('/api/pricing')
+      const offline = await startMockHost(mock.origin, offlineState, { secrets: [[patRef, PAT_FULL], ['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
+      try {
+        const kept = await offline.call('videoModels')
+        assert.equal(kept.body.ok, true, JSON.stringify(kept.body))
+        assert.equal(kept.body.data.rows.find(row => row.id === 'happywan')?.priceLabel, '价格未知', 'cached rows are returned unchanged while the price table is unavailable')
+      } finally { mock.failures.delete('/api/pricing'); await offline.close() }
+      // A label cached by the previous build with the "起" floor marker is re-priced to the exact rate.
+      const legacyState = structuredClone(stored)
+      for (const entry of legacyState.video.catalogues) if (entry.keyId === 12) for (const row of entry.models) if (row.id === 'happywan') row.priceLabel = '480p ¥0.10/秒起 · 720p ¥0.12/秒起 · 1080p ¥0.14/秒起'
+      const migrated = await startMockHost(mock.origin, legacyState, { secrets: [[patRef, PAT_FULL], ['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
+      try {
+        const rows = await migrated.call('videoModels')
+        assert.equal(rows.body.ok, true, JSON.stringify(rows.body))
+        assert.equal(rows.body.data.rows.find(row => row.id === 'happywan')?.priceLabel, '480p ¥0.10/秒 · 720p ¥0.12/秒 · 1080p ¥0.14/秒')
+        assert.equal(rows.body.data.rows.find(row => row.id === 'happywan')?.priceLabel.includes('起'), false)
+      } finally { await migrated.close() }
+    } finally { await host.close(); mock.setModels(SECOND_MODEL_KEY, originalVideoModels) }
+  })
+
+  await test('a restart re-prices a cached unknown video row in the background without opening Settings', async () => {
+    const patRef = 'NIKOAPI_MANAGEMENT_TOKEN'
+    const originalVideoModels = structuredClone(mock.models.get(SECOND_MODEL_KEY))
+    mock.setModels(SECOND_MODEL_KEY, [...originalVideoModels, { id: 'happywan' }])
+    const at = '2026-12-16T06:50:50.058Z'
+    const cachedRow = { id: 'happywan', name: 'happywan', price: null, priceLabel: '价格未知', priceDetail: '' }
+    const initial = { ...emptyState(), selectedKeys: [boundKey], keyDirectory, video: { ...emptyState().video, keyId: 12, model: 'happywan', catalogueKeyId: 12, catalogueSite: mock.origin, at,
+      models: [cachedRow], catalogues: [{ site: mock.origin, keyId: 12, model: 'happywan', at, models: [cachedRow] }] } }
+    const submittedBefore = mock.requests.get('/v1/videos') ?? 0
+    const host = await startMockHost(mock.origin, initial, { secrets: [[patRef, PAT_FULL], ['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
+    try {
+      let repaired
+      for (let attempt = 0; attempt < 300; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+        const label = (await host.readState()).video.models.find(row => row.id === 'happywan')?.priceLabel
+        if (label && label !== '价格未知') { repaired = label; break }
+      }
+      assert.equal(repaired, '480p ¥0.10/秒 · 720p ¥0.12/秒 · 1080p ¥0.14/秒')
+      assert.equal(mock.requests.get('/v1/videos') ?? 0, submittedBefore, 'startup repricing never submits a generation')
+    } finally { await host.close(); mock.setModels(SECOND_MODEL_KEY, originalVideoModels) }
+  })
+
+  await test('HappyWan estimates and uploads original multipart references only after order and cost confirmation', async () => {
+    const originalVideoModels = structuredClone(mock.models.get(SECOND_MODEL_KEY))
+    mock.setModels(SECOND_MODEL_KEY, [...originalVideoModels, { id: 'happywan' }])
+    mock.setUploadCapabilities({ max_files: 32, max_file_mb: 64, max_body_mb: 128 })
+    const initial = { ...emptyState(), selectedKeys: [boundKey], keyDirectory, video: { ...emptyState().video } }
+    const host = await startMockHost(mock.origin, initial, { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY]] })
+    try {
+      await host.call('videoSave', { keyId: 12 })
+      const media = join(host.home, 'happywan-media')
+      await mkdir(media, { recursive: true })
+      const first = join(media, 'first.png'), second = join(media, 'second.png'), clip = join(media, 'clip.mp4'), sound = join(media, 'sound.wav')
+      const firstBytes = makePng(8, 6, 1), secondBytes = makePng(7, 5, 2), clipBytes = makeMp4({ duration: 3.2 }), soundBytes = makeWav(4)
+      await Promise.all([writeFile(first, firstBytes), writeFile(second, secondBytes), writeFile(clip, clipBytes), writeFile(sound, soundBytes)])
+      const postsBefore = mock.requests.get('/v1/videos') ?? 0
+      const uploadsBefore = mock.submittedVideoUploads.length
+      const args = {
+        model: 'happywan', prompt: 'Combine all references', referenceMode: 'references',
+        referenceImagePaths: [first, second], referenceVideos: [clip], referenceAudioPaths: [sound],
+        seconds: 6, ratio: '21:9', resolution: '720p', generateAudio: false,
+      }
+      const quote = await host.call('videoEstimate', args)
+      assert.equal(quote.body.ok, true, JSON.stringify(quote.body))
+      const data = quote.body.data
+      // vip group ratio 0.2 turns the mock's 0.6/s into ¥0.12/s; 6 output + 3.2 reference seconds.
+      assert.equal(data.estimate.label, '约 ¥1.10')
+      assert.match(data.estimate.detail, /视频生成单价 ¥0.12\/秒 × 6 秒 \+ 参考视频单价 ¥0.12\/秒 × 3\.2 秒/)
+      assert.equal(data.params.ratio, '21:9')
+      assert.equal(data.params.duration, 6)
+      assert.equal(data.params.billedSeconds, 6)
+      assert.equal(data.params.generateAudio, false)
+      assert.equal(data.params.multipart, true)
+      assert.equal(data.capabilities.upload.signed, true)
+      assert.deepEqual(data.params.referenceOrder.map(row => row.label), ['图1', '图2', '视频1', '音频1'])
+      assert.deepEqual(data.params.referenceOrder.map(row => row.role), ['reference_image', 'reference_image', 'reference_video', 'reference_audio'])
+      assert.equal(data.requiresOrderConfirmation, true)
+      assert.equal(mock.requests.get('/v1/videos') ?? 0, postsBefore, 'quoting HappyWan must not submit a generation')
+      assert.equal(mock.submittedVideoUploads.length, uploadsBefore)
+
+      const refused = await host.call('videoSubmit', { ...args, quoteId: data.quoteId, confirmed: true })
+      assert.equal(refused.body.ok, false)
+      assert.match(refused.body.error.message, /confirm the displayed image\/video\/audio reference order/)
+      assert.equal(mock.requests.get('/v1/videos') ?? 0, postsBefore)
+      const reordered = await host.call('videoSubmit', { ...args, referenceImagePaths: [second, first], referenceOrderConfirmed: true, quoteId: data.quoteId, confirmed: true })
+      assert.equal(reordered.body.ok, false)
+      assert.match(reordered.body.error.message, /no longer matches/)
+      assert.equal(mock.requests.get('/v1/videos') ?? 0, postsBefore, 'changed media order must not submit')
+      await writeFile(first, makePng(8, 6, 9))
+      const changed = await host.call('videoSubmit', { ...args, referenceOrderConfirmed: true, quoteId: data.quoteId, confirmed: true })
+      assert.equal(changed.body.ok, false)
+      assert.match(changed.body.error.message, /no longer matches/)
+      assert.equal(mock.requests.get('/v1/videos') ?? 0, postsBefore, 'changed media bytes must not submit')
+      await writeFile(first, firstBytes)
+
+      const submitted = await host.call('videoSubmit', { ...args, referenceOrderConfirmed: true, quoteId: data.quoteId, confirmed: true })
+      assert.equal(submitted.body.ok, true, JSON.stringify(submitted.body))
+      assert.equal(submitted.body.data.task.status, 'queued')
+      assert.equal(mock.requests.get('/v1/videos') ?? 0, postsBefore + 1)
+      const upload = mock.submittedVideoUploads.at(-1)
+      assert.deepEqual(upload.fields, {
+        model: 'happywan', prompt: args.prompt, ratio: '21:9', resolution: '720p', duration: '6',
+        generate_audio: 'false', watermark: 'false', omni_reference_task_type: 'reference',
+      })
+      assert.deepEqual(upload.files.map(file => file.field), ['reference_image', 'reference_image', 'reference_video', 'reference_audio'])
+      assert.deepEqual(upload.files.map(file => file.filename), [
+        'happywan-reference_image-1.png', 'happywan-reference_image-2.png', 'happywan-reference_video-1.mp4', 'happywan-reference_audio-1.wav',
+      ])
+      assert.deepEqual(upload.files.map(file => file.mimeType), ['image/png', 'image/png', 'video/mp4', 'audio/wav'])
+      assert.ok(upload.files[0].bytes.equals(firstBytes) && upload.files[1].bytes.equals(secondBytes) && upload.files[2].bytes.equals(clipBytes) && upload.files[3].bytes.equals(soundBytes))
+      assert.equal(upload.fields.reference_videos, undefined, 'HappyWan never sends the rejected JSON reference_videos field')
+      await host.flush()
+      const saved = (await host.readState()).video.tasks[0]
+      assert.equal(saved.model, 'happywan')
+      assert.equal(saved.params.ratio, '21:9')
+      assert.equal(saved.params.referenceMode, 'references')
+      assert.equal(saved.params.referenceVideoSeconds, 3.2)
+      assert.equal(saved.params.referenceVideoCount, 1)
+      assert.equal(saved.params.referenceAudioCount, 1)
+      assert.equal(saved.params.generateAudio, false)
+
+      // Smart duration is quoted as the reservation the gateway will make, not as a fixed final price.
+      const smart = await host.call('videoEstimate', { model: 'happywan', prompt: 'Smart duration', seconds: -1, resolution: '720p' })
+      assert.equal(smart.body.ok, true, JSON.stringify(smart.body))
+      assert.equal(smart.body.data.estimate.label, '预扣约 ¥5.40')
+      assert.match(smart.body.data.estimate.detail, /按 45 秒预扣估算，完成后按实际时长结算/)
+      assert.equal(smart.body.data.params.seconds, -1)
+      assert.equal(smart.body.data.params.billedSeconds, 45)
+      assert.equal(smart.body.data.capabilities.duration.smartReserveSeconds, 45)
+
+      // The gateway's published upload limits are honoured before any file body is sent.
+      mock.setUploadCapabilities({ max_files: 2, max_file_mb: 64, max_body_mb: 128 })
+      const limited = await host.call('videoEstimate', { model: 'happywan', prompt: 'Too many files', referenceMode: 'references', referenceImagePaths: [first, second, first] })
+      assert.equal(limited.body.ok, false)
+      assert.match(limited.body.error.message, /at most 2 files/)
+      assert.equal(mock.requests.get('/v1/videos') ?? 0, postsBefore + 1)
+
+      // Older gateways lack the capabilities route: use the supplied client's legacy inline limits (one video, 30s reserve).
+      mock.setUploadCapabilities(null)
+      const legacy = await host.call('videoEstimate', { model: 'happywan', prompt: 'Legacy smart', referenceMode: 'references', referenceVideos: [clip], seconds: -1, resolution: '720p' })
+      assert.equal(legacy.body.ok, true, JSON.stringify(legacy.body))
+      assert.equal(legacy.body.data.estimate.label, '预扣约 ¥3.98')
+      assert.match(legacy.body.data.estimate.detail, /按 30 秒预扣估算/)
+      assert.equal(legacy.body.data.params.billedSeconds, 30)
+      assert.equal(legacy.body.data.capabilities.upload.signed, false)
+      const legacyTwo = await host.call('videoEstimate', { model: 'happywan', prompt: 'Legacy two videos', referenceMode: 'references', referenceVideos: [clip, clip] })
+      assert.equal(legacyTwo.body.ok, false)
+      assert.match(legacyTwo.body.error.message, /at most 1 reference videos/)
+    } finally {
+      mock.setUploadCapabilities({ max_files: 32, max_file_mb: 64, max_body_mb: 128 })
+      mock.setModels(SECOND_MODEL_KEY, originalVideoModels)
+      await host.close()
+      mock.resetVideoActivity()
+    }
   })
 
   await test('changed video tariffs invalidate a quote before any paid request', async () => {

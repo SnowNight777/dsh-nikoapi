@@ -17,9 +17,11 @@ import { createHash, randomUUID } from 'node:crypto'
 import { basename, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createVideoClient, normalizeSiteOrigin, normalizeVideoRequest, saveVideo } from './lib/video-client.js'
-import { priceVideoModels, estimateVideoPrice, priceFingerprint } from './lib/video-models.js'
+import { priceVideoModels, estimateVideoPrice, priceFingerprint, videoPriceNeedsRefresh } from './lib/video-models.js'
 import { videoCapabilities } from './lib/video-capabilities.js'
 import { loadImageReferences } from './lib/video-references.js'
+import { loadVideoReferences } from './lib/video-reference-videos.js'
+import { HAPPY_WAN_MODEL, prepareHappyWanRequest, happyWanCapabilities, decorateHappyWanEstimate } from './lib/video-happywan.js'
 
 export const name = 'nikoapi'
 export const inject = ['credentials']
@@ -384,15 +386,24 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     const cached = catalogueEntry('video', keyId)
     const withPrices = async models => {
       const pricing = await pricingFor().catch(() => null)
+      // Without a price table there is nothing to re-price: keep the cached labels instead of
+      // replacing known prices with "unknown" during a temporary outage.
+      if (!pricing || !Array.isArray(pricing.rows) || pricing.rows.length === 0) return null
       const key = imageKeyRow(keyId)
-      return priceVideoModels({ models, pricingRows: pricing?.rows, groupRatio: pricing?.groupRatio,
+      return priceVideoModels({ models, pricingRows: pricing.rows, groupRatio: pricing.groupRatio,
         keyGroup: key?.group, autoGroups: key?.autoGroups })
     }
     if (!force && cached?.at) {
-      if (cached.models.every(row => typeof row.priceLabel === 'string')) return { keyId, rows: cached.models, at: cached.at, model: cached.model }
+      // Cached "价格未知" rows (or labels from an older build) are re-priced once the price table
+      // can explain them; up-to-date priced rows are served without a network request.
+      const stale = cached.models.some(videoPriceNeedsRefresh)
+      if (!stale) return { keyId, rows: cached.models, at: cached.at, model: cached.model }
       const rows = await withPrices(cached.models)
-      cacheCatalogue('video', keyId, rows, cached.model, cached.at)
-      await save()
+      if (!rows) return { keyId, rows: cached.models, at: cached.at, model: cached.model }
+      if (JSON.stringify(rows) !== JSON.stringify(cached.models)) {
+        cacheCatalogue('video', keyId, rows, cached.model, cached.at)
+        await save()
+      }
       return { keyId, rows, at: cached.at, model: cached.model }
     }
     const secret = await requireVideoKey(keyId)
@@ -441,17 +452,55 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     await save()
     return describeVideo()
   }
+  function videoQuoteParams(normalized, referenceSignature, referenceVideoSignature) {
+    return {
+      aspect: normalized.aspect, seconds: normalized.seconds, resolution: normalized.resolution,
+      referencesCount: normalized.referencesCount, referenceMode: normalized.referenceMode, referenceSignature,
+      referenceVideoCount: normalized.referenceVideoCount, referenceVideoSeconds: normalized.referenceVideoSeconds, referenceVideoSignature,
+      ...(normalized.protocol === HAPPY_WAN_MODEL ? {
+        ratio: normalized.ratio, duration: normalized.duration, generateAudio: normalized.generateAudio,
+        watermark: normalized.watermark, referenceAudioCount: normalized.referenceAudioCount,
+      } : {}),
+    }
+  }
+  function videoPriceEstimate(model, normalized, pricing, key) {
+    return decorateHappyWanEstimate(estimateVideoPrice({ modelId: model, resolution: normalized.resolution, seconds: normalized.seconds,
+      referenceVideoSeconds: normalized.referenceVideoSeconds, pricingRows: pricing.rows, groupRatio: pricing.groupRatio,
+      keyGroup: key.group, autoGroups: key.autoGroups }), normalized)
+  }
   async function videoEstimateInput(input = {}) {
     const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : state.video.model
     const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : ''
     if (!prompt) throw fail('bad_input', 'a video prompt is required')
+    if (model === HAPPY_WAN_MODEL) {
+      const limits = await videoClient().happyWanUploadLimits()
+      const prepared = await prepareHappyWanRequest({ ...input, model, prompt }, { limits })
+      return { model, normalized: prepared.normalized, referenceImages: [], referenceSignature: prepared.signature,
+        referenceVideoSignature: prepared.videoSignature, referenceOrder: prepared.order,
+        referenceOrderConfirmed: input.referenceOrderConfirmed === true, mediaFiles: prepared.media }
+    }
+    if (['edit', 'extend'].includes(input.referenceMode)) throw fail('bad_input', 'referenceMode edit and extend are supported only by happywan')
+    if (input.referenceAudioPaths !== undefined || input.ratio !== undefined || input.generateAudio !== undefined || input.watermark !== undefined) {
+      throw fail('bad_input', 'ratio, generateAudio, watermark and referenceAudioPaths are HappyWan-only parameters')
+    }
     if (Object.hasOwn(input, 'referenceImages')) throw fail('bad_input', 'pass local image file paths, not image bytes')
     const references = await loadImageReferences(input.referenceImagePaths)
+    const referenceVideos = await loadVideoReferences(input.referenceVideos)
     const referenceMode = input.referenceMode ?? (references.dataUrls.length === 1 ? 'start_end' : references.dataUrls.length ? undefined : 'none')
     if (references.dataUrls.length > 1 && !referenceMode) throw fail('bad_input', 'choose start_end or references mode for multiple images')
-    const normalized = normalizeVideoRequest({ ...input, prompt, referenceImages: references.dataUrls, referenceMode, model })
-    return { model, normalized, referenceImages: references.dataUrls, referenceSignature: references.signature, referenceOrder: references.order,
-      referenceOrderConfirmed: input.referenceOrderConfirmed === true }
+    const hasUnmeasuredLocalVideo = referenceVideos.order.some(row => row.source === 'local' && row.durationSeconds === null)
+    const referenceVideoSecondsInput = hasUnmeasuredLocalVideo ? undefined : input.referenceVideoSeconds
+    const normalized = normalizeVideoRequest({ ...input, prompt, referenceImages: references.dataUrls, referenceMode, model,
+      referenceVideoUrls: referenceVideos.urls, referenceVideoDurations: referenceVideos.order.map(row => row.durationSeconds),
+      // If a local MP4/MOV has no readable duration metadata, suppress a URL-only duration override
+      // rather than accidentally omitting that local clip from the input_seconds quote.
+      referenceVideoSeconds: referenceVideoSecondsInput })
+    const referenceOrder = [...references.order.map(row => ({ ...row, type: 'image' })), ...referenceVideos.order]
+      .map((row, index) => ({ ...row, position: index + 1 }))
+    return { model, normalized, referenceImages: references.dataUrls, referenceSignature: references.signature,
+      referenceVideoUrls: referenceVideos.urls, referenceVideoDurations: referenceVideos.order.map(row => row.durationSeconds),
+      referenceVideoSecondsInput, referenceVideoSignature: referenceVideos.signature, referenceOrder,
+      referenceOrderConfirmed: input.referenceOrderConfirmed === true, mediaFiles: [] }
   }
   async function currentVideoPricing(keyId, site, { force = false } = {}) {
     const pat = await requirePat()
@@ -468,26 +517,32 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     return { pricing, key }
   }
   async function createVideoQuote(input = {}) {
-    const { model, normalized, referenceImages, referenceSignature, referenceOrder, referenceOrderConfirmed } = await videoEstimateInput(input)
+    const { model, normalized, referenceImages, referenceSignature, referenceVideoSignature, referenceOrder, referenceOrderConfirmed } = await videoEstimateInput(input)
     const catalogue = await videoCatalogueFor()
     if (!catalogue.rows.some(row => row.id === model)) throw fail('bad_input', 'choose a model from the current video Key list')
     const keyId = state.video.keyId, site = origin
     if (!keyId) throw fail('bad_input', 'select a video Key before requesting an estimate')
     const { pricing, key } = await currentVideoPricing(keyId, site)
-    const estimate = estimateVideoPrice({ modelId: model, resolution: normalized.resolution, seconds: normalized.seconds,
-      pricingRows: pricing.rows, groupRatio: pricing.groupRatio, keyGroup: key.group, autoGroups: key.autoGroups })
+    const estimate = videoPriceEstimate(model, normalized, pricing, key)
     const pricingVersion = priceFingerprint({ modelId: model, pricingRows: pricing.rows, groupRatio: pricing.groupRatio,
       keyGroup: key.group, autoGroups: key.autoGroups })
     const quoteId = randomUUID()
     const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString()
-    videoQuotes.set(quoteId, { site, keyId, model, prompt: typeof input.prompt === 'string' ? input.prompt.trim() : '', params: {
-      aspect: normalized.aspect, seconds: normalized.seconds, resolution: normalized.resolution,
-      referencesCount: normalized.referencesCount, referenceMode: normalized.referenceMode, referenceSignature }, estimate, pricingVersion, expiresAt })
+    const params = videoQuoteParams(normalized, referenceSignature, referenceVideoSignature)
+    videoQuotes.set(quoteId, { site, keyId, model, prompt: typeof input.prompt === 'string' ? input.prompt.trim() : '', params, estimate, pricingVersion, expiresAt })
     for (const [id, quote] of videoQuotes) if (Date.parse(quote.expiresAt) < Date.now()) videoQuotes.delete(id)
     while (videoQuotes.size > 100) videoQuotes.delete(videoQuotes.keys().next().value)
     const requiresOrderConfirmation = referenceOrder.length > 1 && !referenceOrderConfirmed
-    return { quoteId, expiresAt, model, estimate, capabilities: videoCapabilities(model), params: { resolution: normalized.resolution, seconds: normalized.seconds, aspect: normalized.aspect,
-      referenceMode: normalized.referenceMode, referenceOrder }, requiresOrderConfirmation,
+    const happyWan = normalized.protocol === HAPPY_WAN_MODEL
+    return { quoteId, expiresAt, model, estimate,
+      capabilities: happyWan ? happyWanCapabilities(normalized.uploadLimits) : videoCapabilities(model),
+      params: { resolution: normalized.resolution, seconds: happyWan ? normalized.duration : normalized.seconds,
+        ...(happyWan ? { billedSeconds: normalized.seconds, ratio: normalized.ratio, duration: normalized.duration,
+          generateAudio: normalized.generateAudio, watermark: normalized.watermark, multipart: normalized.multipart } : {}),
+        aspect: normalized.aspect, referenceMode: normalized.referenceMode, referenceOrder,
+        referencesCount: normalized.referencesCount, referenceVideoCount: normalized.referenceVideoCount,
+        referenceVideoSeconds: normalized.referenceVideoSeconds,
+        ...(happyWan ? { referenceAudioCount: normalized.referenceAudioCount } : {}) }, requiresOrderConfirmation,
       referenceOrderConfirmed: referenceOrder.length <= 1 || referenceOrderConfirmed }
   }
   async function estimateVideo(input = {}) { return createVideoQuote(input) }
@@ -498,10 +553,9 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     }
     const quote = videoQuotes.get(input.quoteId)
     if (!quote || Date.parse(quote.expiresAt) <= Date.now()) throw fail('bad_input', 'video estimate expired or not found; request a fresh estimate first')
-    const { model, normalized, referenceImages, referenceSignature, referenceOrder, referenceOrderConfirmed } = await videoEstimateInput(input)
-    const params = { aspect: normalized.aspect, seconds: normalized.seconds, resolution: normalized.resolution,
-      referencesCount: normalized.referencesCount, referenceMode: normalized.referenceMode, referenceSignature }
-    if (referenceOrder.length > 1 && input.confirmed === true && !referenceOrderConfirmed) throw fail('bad_input', 'confirm the displayed image order with the user before submitting')
+    const { model, normalized, referenceImages, referenceSignature, referenceVideoUrls, referenceVideoDurations, referenceVideoSecondsInput, referenceVideoSignature, referenceOrder, referenceOrderConfirmed, mediaFiles } = await videoEstimateInput(input)
+    const params = videoQuoteParams(normalized, referenceSignature, referenceVideoSignature)
+    if (referenceOrder.length > 1 && input.confirmed === true && !referenceOrderConfirmed) throw fail('bad_input', 'confirm the displayed image/video/audio reference order with the user before submitting')
     if (quote.site !== origin || quote.keyId !== state.video.keyId || quote.model !== model || quote.prompt !== normalized.prompt || JSON.stringify(quote.params) !== JSON.stringify(params)) {
       throw fail('bad_input', 'video estimate no longer matches the current site, Key, model or request; request a fresh estimate')
     }
@@ -509,8 +563,7 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     if (!catalogue.rows.some(row => row.id === model)) throw fail('bad_input', 'choose a model from the current video Key list')
     const keyId = state.video.keyId, site = origin
     const { pricing, key } = await currentVideoPricing(keyId, site, { force: true })
-    const currentEstimate = estimateVideoPrice({ modelId: model, resolution: normalized.resolution, seconds: normalized.seconds,
-      pricingRows: pricing.rows, groupRatio: pricing.groupRatio, keyGroup: key.group, autoGroups: key.autoGroups })
+    const currentEstimate = videoPriceEstimate(model, normalized, pricing, key)
     const currentFingerprint = priceFingerprint({ modelId: model, pricingRows: pricing.rows, groupRatio: pricing.groupRatio,
       keyGroup: key.group, autoGroups: key.autoGroups })
     if (currentFingerprint !== quote.pricingVersion || JSON.stringify(currentEstimate) !== JSON.stringify(quote.estimate)) {
@@ -525,7 +578,10 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
       estimatedCost: quote.estimate, actualCost: null, nextPollAt: null, monitorAttempts: 0,
       params }
     try {
-      const result = await videoClient(site).submit(secret, { ...input, model, referenceImages, referenceMode: normalized.referenceMode })
+      const result = normalized.protocol === HAPPY_WAN_MODEL
+        ? await videoClient(site).submitHappyWan(secret, normalized.fields, mediaFiles)
+        : await videoClient(site).submit(secret, { ...input, model, referenceImages, referenceVideoUrls,
+          referenceVideoDurations, referenceVideoSeconds: referenceVideoSecondsInput, referenceMode: normalized.referenceMode })
       task.id = result.id; task.upstreamId = result.id; task.status = result.status; task.progress = result.progress; task.expiresAt = result.expiresAt; task.error = ''
       task.completedAt = result.status === 'completed' ? now : null
       task.nextPollAt = result.status === 'completed' ? null : new Date(Date.now() + 15_000).toISOString()
@@ -1476,6 +1532,18 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     })
     return enqueue(() => operations[method](params ?? {}))
   }
+  // A video catalogue cached by an older build may still carry "价格未知" rows or legacy labels.
+  // Re-price it once in the background (price table only, never the paid generation endpoint) so
+  // opening Settings shows the current prices without a plugin restart or a manual refresh.
+  // Queue it synchronously so a slow startup cost sync cannot delay this local-only repair.
+  void enqueue(() => {
+    const keyId = state.video?.keyId
+    if (!Number.isSafeInteger(keyId) || keyId <= 0) return
+    const cached = catalogueEntry('video', keyId)
+    if (!cached || !Array.isArray(cached.models)) return
+    if (!cached.models.some(videoPriceNeedsRefresh)) return
+    return videoCatalogueFor()
+  }).catch(() => {})
   const executeImageTool = async (args, exec) => {
     const prompt = typeof args?.prompt === 'string' ? args.prompt.trim() : ''
     if (!prompt) throw new Error('a prompt is required')

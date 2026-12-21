@@ -31,6 +31,18 @@ function send(res, status, value, headers = {}) {
 }
 function bearer(req) { const match = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization ?? '').trim()); return match?.[1] ?? '' }
 async function readBody(req) { const chunks = []; for await (const chunk of req) chunks.push(chunk); const text = Buffer.concat(chunks).toString('utf8'); return text.trim() ? JSON.parse(text) : {} }
+async function readMultipart(req) {
+  const chunks = []
+  for await (const chunk of req) chunks.push(chunk)
+  const request = new Request('http://localhost/v1/videos', { method: 'POST', headers: { 'content-type': String(req.headers['content-type'] ?? '') }, body: Buffer.concat(chunks) })
+  const form = await request.formData()
+  const fields = {}, files = []
+  for (const [field, value] of form.entries()) {
+    if (typeof value === 'string') fields[field] = value
+    else files.push({ field, filename: value.name, mimeType: value.type || '', size: value.size, bytes: Buffer.from(await value.arrayBuffer()) })
+  }
+  return { fields, files }
+}
 
 export async function startMockNiko(options = {}) {
   const keys = structuredClone(initialKeys)
@@ -39,6 +51,8 @@ export async function startMockNiko(options = {}) {
   const models = new Map([...initialModels].map(([key, rows]) => [key, structuredClone(rows)]))
   const videoTasks = new Map()
   const submittedVideoPayloads = []
+  const submittedVideoUploads = []
+  let uploadCapabilities = { max_files: 32, max_file_mb: 64, max_body_mb: 128 }
   let nextVideoId = 1
   if (options.expressionModel) {
     models.set(MODEL_KEY, [...models.get(MODEL_KEY).filter(row => row.id !== 'tiered-test'), { id: 'tiered-test', object: 'model', supported_endpoint_types: ['openai'] }])
@@ -87,9 +101,20 @@ export async function startMockNiko(options = {}) {
     if (failures.has(url.pathname)) return send(res, 503, { success: false, message: 'synthetic upstream unavailable' })
     const token = bearer(req)
     if (url.pathname === '/api/status') return send(res, 200, { success: true, data: { version: '2026.11.06-78a1a249', quota_per_unit: 500000, quota_display_type: 'CNY', system_name: 'NikoAPI' } })
+    if (url.pathname === '/pg/video-studio/capabilities' && req.method === 'GET') {
+      if (!uploadCapabilities) return send(res, 404, { success: false, message: 'not found' })
+      return send(res, 200, { success: true, data: { happywan_upload: uploadCapabilities } })
+    }
     if (url.pathname === '/v1/videos' && req.method === 'POST') {
       if (!modelCatalogs.has(token)) return send(res, 401, { success: false, message: 'invalid key' })
-      const input = await readBody(req), id = `mock-video-${nextVideoId++}`
+      const id = `mock-video-${nextVideoId++}`
+      if (String(req.headers['content-type'] ?? '').startsWith('multipart/form-data')) {
+        const upload = await readMultipart(req)
+        submittedVideoUploads.push(upload)
+        videoTasks.set(id, { id, status: 'queued', prompt: upload.fields.prompt, params: upload.fields })
+        return send(res, 200, { data: { id, status: 'queued' } })
+      }
+      const input = await readBody(req)
       submittedVideoPayloads.push(structuredClone(input))
       videoTasks.set(id, { id, status: 'queued', prompt: input.prompt, params: input })
       return send(res, 200, { data: { id, status: 'queued' } })
@@ -156,13 +181,28 @@ export async function startMockNiko(options = {}) {
       { model_name: 'per-call-test', quota_type: 1, model_price: 0.02, enable_groups: ['default'] },
       { model_name: 'veo-3.1-fast', quota_type: 0, billing_mode: 'tiered_expr', billing_expr: `u("resolution") == "720p" ? tier("720p", u("videos") * ${videoRate}) : u("resolution") == "1080p" ? tier("1080p", u("videos") * ${videoRate}) : tier("4k", u("videos") * ${videoRate * 2})`, billing_usage_schema: { videos: { type: 'number', unit: 'count', unitLabel: { zh: '次' } }, resolution: { enum: ['720p', '1080p', '4k'] } }, enable_groups: ['default', 'vip'] },
       { model_name: 'tiered-test', quota_type: 0, model_ratio: 1, billing_mode: 'tiered_expr', billing_expr: expression, enable_groups: ['default'] },
+      // The model-level expression is the site's zero placeholder; the tariff is published in the plugin variant only.
+      { model_name: 'happywan', quota_type: 0, billing_mode: 'tiered_expr', enable_groups: ['default', 'vip'],
+        billing_expr: 'tier("base", u("input_seconds") * 0 + u("seconds") * 0)',
+        billing_usage_schema: { input_seconds: { type: 'number', unit: 'second', description: { zh: '参考视频单价' } }, seconds: { type: 'number', unit: 'second', description: { zh: '视频生成单价' } }, resolution: { enum: ['480p', '720p', '1080p'] } },
+        billing_plugin_variants: [{ plugin_key: 'opendesign-happywan', plugin_name: 'OpenDesign · HappyWan', billing_mode: 'tiered_expr',
+          billing_expr: 'u("resolution") == "480p" ? tier("480p", u("input_seconds") * 0.5 + u("seconds") * 0.5) : u("resolution") == "720p" ? tier("720p", u("input_seconds") * 0.6 + u("seconds") * 0.6) : tier("1080p", u("input_seconds") * 0.7 + u("seconds") * 0.7)',
+          billing_usage_schema: { input_seconds: { type: 'number', unit: 'second', description: { zh: '参考视频单价' } }, seconds: { type: 'number', unit: 'second', description: { zh: '视频生成单价' } }, resolution: { enum: ['480p', '720p', '1080p'] } } }] },
       { model_name: 'missing-ratio-test', quota_type: 0, model_ratio: 1, enable_groups: ['default'] },
     ], group_ratio: { default: 0.5, vip: 0.2, 'GPT官key': 0.15 }, usable_group: { default: '默认分组说明', vip: '开发分组说明', 'GPT官key': 'SVIP有效价' }, auto_groups: ['default', 'vip'] }, [PAT_FULL, PAT_READONLY].includes(token) ? { 'auth-version': 'synthetic-account-identity' } : {})
     return send(res, 404, { success: false, message: 'not found' })
   })
   await listen(site)
-  return { origin: `http://127.0.0.1:${site.address().port}`, trapOrigin: `http://127.0.0.1:${trapPort}`, seenByTrap, groupUpdates, requests, failures, rateLimited, keys, models, modelCatalogs, submittedVideoPayloads, blockNext,
+  return { origin: `http://127.0.0.1:${site.address().port}`, trapOrigin: `http://127.0.0.1:${trapPort}`, seenByTrap, groupUpdates, requests, failures, rateLimited, keys, models, modelCatalogs, submittedVideoPayloads, submittedVideoUploads, blockNext,
     setVideoRate(value) { videoRate = value },
+    setUploadCapabilities(value) { uploadCapabilities = value },
+    resetVideoActivity() {
+      nextVideoId = 1
+      videoTasks.clear()
+      submittedVideoPayloads.length = 0
+      submittedVideoUploads.length = 0
+      for (const path of [...requests.keys()]) if (path === '/v1/videos' || path.startsWith('/v1/videos/')) requests.delete(path)
+    },
     failNetwork(path, count = 1) { if (count > 0) networkFailures.set(path, count) },
     deleteKey(id) {
       const index = keys.findIndex(key => key.id === id)

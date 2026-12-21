@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { priceVideoModels, estimateVideoPrice, priceFingerprint } from '../lib/video-models.js'
+import { priceVideoModels, estimateVideoPrice, priceFingerprint, videoPriceNeedsRefresh } from '../lib/video-models.js'
 
 const ratio = { '视频专用': 1 }
 const models = [
@@ -45,4 +45,69 @@ const unknownEstimate = estimateVideoPrice({ modelId: 'not-listed', resolution: 
 assert.equal(unknownEstimate.known, false)
 const badUnitEstimate = estimateVideoPrice({ modelId: 'future-unknown', resolution: '720p', seconds: 4, pricingRows: [{ model_name: 'future-unknown', enable_groups: ['视频专用'], billing_expr: 'tier("base", u("frames") * 3)', billing_usage_schema: { frames: { type: 'number', unit: 'frame' } } }], groupRatio: ratio, keyGroup: '视频专用' })
 assert.equal(badUnitEstimate.known, false)
-console.log('video-models: 13 passed, 0 failed')
+// A row publishing `billing_plugin_variants` carries the real tariff in the variant: the site's
+// model-level expression is then only a placeholder (NikoAPI ships a zero tier for happywan).
+const happySchema = {
+  input_seconds: { type: 'number', unit: 'second', description: { zh: '参考视频单价' } },
+  seconds: { type: 'number', unit: 'second', description: { zh: '视频生成单价' } },
+  resolution: { enum: ['480p', '720p', '1080p'] },
+}
+const happyVariant = {
+  plugin_key: 'opendesign-happywan', plugin_name: 'OpenDesign · HappyWan', billing_mode: 'tiered_expr',
+  billing_expr: 'u("resolution") == "480p" ? tier("480p", u("input_seconds") * 0.05 + u("seconds") * 0.05) : u("resolution") == "720p" ? tier("720p", u("input_seconds") * 0.06 + u("seconds") * 0.06) : tier("1080p", u("input_seconds") * 0.07 + u("seconds") * 0.07)',
+  billing_usage_schema: happySchema,
+}
+const happyRow = {
+  model_name: 'happywan', enable_groups: ['视频专用'], billing_mode: 'tiered_expr',
+  billing_expr: 'tier("base", u("input_seconds") * 0 + u("seconds") * 0)',
+  billing_usage_schema: happySchema, billing_plugin_variants: [happyVariant],
+}
+const happyPrice = priceVideoModels({ models: [{ id: 'happywan' }], pricingRows: [happyRow], groupRatio: ratio, keyGroup: '视频专用' })[0]
+assert.equal(happyPrice.priceLabel, '480p ¥0.05/秒 · 720p ¥0.06/秒 · 1080p ¥0.07/秒')
+assert.equal(happyPrice.priceDetail, '480p：视频生成单价 ¥0.05/秒 + 参考视频单价 ¥0.05/秒（价格表单位）；720p：视频生成单价 ¥0.06/秒 + 参考视频单价 ¥0.06/秒（价格表单位）；1080p：视频生成单价 ¥0.07/秒 + 参考视频单价 ¥0.07/秒（价格表单位）')
+// This plugin only sends images, never a reference video, so input_seconds is zero for its requests.
+const happyEstimate = estimateVideoPrice({ modelId: 'happywan', resolution: '1080p', seconds: 5, pricingRows: [happyRow], groupRatio: ratio, keyGroup: '视频专用' })
+assert.equal(happyEstimate.label, '约 ¥0.35')
+assert.match(happyEstimate.detail, /视频生成单价 ¥0.07\/秒 × 5 秒 \+ 参考视频单价 ¥0.07\/秒 × 0 秒/)
+// Group ratio applies to every component, and the zero placeholder is never quoted.
+const happyScaled = estimateVideoPrice({ modelId: 'happywan', resolution: '480p', seconds: 10, pricingRows: [happyRow], groupRatio: { '视频专用': 0.5 }, keyGroup: '视频专用' })
+assert.equal(happyScaled.label, '约 ¥0.25', 'raw 0.05×10×0.5, rounded once at the end')
+assert.equal(priceVideoModels({ models: [{ id: 'happywan' }], pricingRows: [happyRow], groupRatio: { default: 1 }, keyGroup: 'default' })[0].priceLabel, '价格未知', 'a variant must still respect the Key group')
+// The request does not tell the client which server-side billing plugin will charge it: two
+// variants that disagree (or any variant we cannot parse) leave the model unpriced.
+const otherVariant = { ...happyVariant, plugin_key: 'other', billing_expr: 'tier("base", u("seconds") * 0.5)' }
+assert.equal(priceVideoModels({ models: [{ id: 'happywan' }], pricingRows: [{ ...happyRow, billing_plugin_variants: [happyVariant, otherVariant] }], groupRatio: ratio, keyGroup: '视频专用' })[0].priceLabel, '价格未知')
+assert.equal(estimateVideoPrice({ modelId: 'happywan', resolution: '480p', seconds: 5, pricingRows: [{ ...happyRow, billing_plugin_variants: [happyVariant, otherVariant] }], groupRatio: ratio, keyGroup: '视频专用' }).known, false)
+const unsupportedVariant = { ...happyVariant, billing_expr: 'tier("base", u("seconds") * 0.05) * 2' }
+assert.equal(priceVideoModels({ models: [{ id: 'happywan' }], pricingRows: [{ ...happyRow, billing_plugin_variants: [unsupportedVariant] }], groupRatio: ratio, keyGroup: '视频专用' })[0].priceLabel, '价格未知', 'must not fall back to the zero placeholder when the variant is unparseable')
+const ratioVariant = { ...happyVariant, billing_mode: 'ratio', billing_expr: '' }
+assert.equal(priceVideoModels({ models: [{ id: 'happywan' }], pricingRows: [{ ...happyRow, billing_plugin_variants: [ratioVariant] }], groupRatio: ratio, keyGroup: '视频专用' })[0].priceLabel, '价格未知')
+// Identical plans under different plugin keys stay priced; a variant's own schema wins over the row's.
+const samePlan = { ...happyVariant, plugin_key: 'same-plan-copy', billing_expr: 'u("resolution") == "480p" ? tier("480p", u("seconds") * 0.05 + u("input_seconds") * 0.05) : u("resolution") == "720p" ? tier("720p", u("seconds") * 0.06 + u("input_seconds") * 0.06) : tier("1080p", u("seconds") * 0.07 + u("input_seconds") * 0.07)' }
+assert.equal(priceVideoModels({ models: [{ id: 'happywan' }], pricingRows: [{ ...happyRow, billing_plugin_variants: [happyVariant, samePlan] }], groupRatio: ratio, keyGroup: '视频专用' })[0].priceLabel, '480p ¥0.05/秒 · 720p ¥0.06/秒 · 1080p ¥0.07/秒')
+const variantSchemaRow = { model_name: 'happywan', enable_groups: ['视频专用'], billing_expr: 'tier("base", fixed(0))', billing_plugin_variants: [{ ...happyVariant, billing_usage_schema: undefined }], billing_usage_schema: happySchema }
+assert.equal(priceVideoModels({ models: [{ id: 'happywan' }], pricingRows: [variantSchemaRow], groupRatio: ratio, keyGroup: '视频专用' })[0].priceLabel, '480p ¥0.05/秒 · 720p ¥0.06/秒 · 1080p ¥0.07/秒', 'schema falls back to the row when the variant omits it')
+// A usage expression whose every coefficient is zero is a placeholder, not a free tier: never quote ¥0.00 from it.
+for (const billingExpr of ['tier("base", u("seconds") * 0)', 'tier("base", u("input_seconds") * 0 + u("seconds") * 0)']) {
+  assert.equal(priceVideoModels({ models: [{ id: 'zero' }], pricingRows: [{ model_name: 'zero', enable_groups: ['视频专用'], billing_expr: billingExpr, billing_usage_schema: happySchema }], groupRatio: ratio, keyGroup: '视频专用' })[0].priceLabel, '价格未知')
+  assert.equal(estimateVideoPrice({ modelId: 'zero', resolution: '480p', seconds: 5, pricingRows: [{ model_name: 'zero', enable_groups: ['视频专用'], billing_expr: billingExpr, billing_usage_schema: happySchema }], groupRatio: ratio, keyGroup: '视频专用' }).known, false)
+}
+// Seedance-style rows carry their full expression both at row level and as a variant; both quote the same.
+const seedVariantRow = { ...prices[1], billing_plugin_variants: [{ plugin_key: 'sd25_video', plugin_name: 'SD2.5', billing_mode: 'tiered_expr', billing_expr: prices[1].billing_expr, billing_usage_schema: prices[1].billing_usage_schema }] }
+assert.equal(priceVideoModels({ models: [models[1]], pricingRows: [seedVariantRow], groupRatio: ratio, keyGroup: '视频专用' })[0].priceLabel, '480p ¥0.30/秒 · 720p ¥0.60/秒 · 1080p ¥1.20/秒')
+assert.equal(estimateVideoPrice({ modelId: 'seedance-2.5', resolution: '720p', seconds: 4, pricingRows: [seedVariantRow], groupRatio: ratio, keyGroup: '视频专用' }).label, '约 ¥2.40')
+// A variant with an unrecognised unit field must not be underquoted.
+assert.equal(priceVideoModels({ models: [{ id: 'happywan' }], pricingRows: [{ ...happyRow, billing_plugin_variants: [{ ...happyVariant, billing_usage_schema: { ...happySchema, input_seconds: { type: 'number', unit: 'frame' } } }] }], groupRatio: ratio, keyGroup: '视频专用' })[0].priceLabel, '价格未知')
+// A multi-field tier without a generated-seconds component has no predictable floor.
+assert.equal(priceVideoModels({ models: [{ id: 'happywan' }], pricingRows: [{ ...happyRow, billing_plugin_variants: [{ ...happyVariant, billing_expr: 'tier("base", u("input_seconds") * 0.05)' }] }], groupRatio: ratio, keyGroup: '视频专用' })[0].priceLabel, '价格未知')
+// The per-second figure is exact for this plugin (images only, never a reference video), so the
+// catalogue label never carries a "from" qualifier; another metered add-on makes it unknown.
+assert.equal(happyPrice.priceLabel.includes('起'), false)
+assert.equal(priceVideoModels({ models: [{ id: 'happywan' }], pricingRows: [{ ...happyRow, billing_usage_schema: { ...happySchema, videos: { type: 'number', unit: 'count', description: { zh: '附加次数' } } }, billing_plugin_variants: [{ ...happyVariant, billing_usage_schema: { ...happySchema, videos: { type: 'number', unit: 'count', description: { zh: '附加次数' } } }, billing_expr: 'tier("base", u("seconds") * 0.05 + u("videos") * 0.1)' }] }], groupRatio: ratio, keyGroup: '视频专用' })[0].priceLabel, '价格未知', 'an extra metered field other than reference-video seconds cannot be quoted as exact')
+// Cached labels from older builds ("价格未知" or the old "起" floor marker) are re-priced; current ones are kept.
+assert.equal(videoPriceNeedsRefresh({ priceLabel: '价格未知' }), true)
+assert.equal(videoPriceNeedsRefresh({ priceLabel: '480p ¥0.04/秒起 · 720p ¥0.05/秒起' }), true)
+assert.equal(videoPriceNeedsRefresh({}), true)
+assert.equal(videoPriceNeedsRefresh({ priceLabel: '480p ¥0.05/秒 · 720p ¥0.06/秒' }), false)
+assert.equal(videoPriceNeedsRefresh({ priceLabel: '¥0.20/次' }), false)
+console.log('video-models: 31 passed, 0 failed')
