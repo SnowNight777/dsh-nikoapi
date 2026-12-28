@@ -31,10 +31,10 @@ async function test(name, fn) {
 const mock = await startMockNiko()
 try {
   const client = createNikoClient({ baseUrl: mock.origin })
-  await test('DSH host and store declare the same range with explicit 0.3.0 prerelease support', async () => {
+  await test('DSH host and store declare the same range with explicit 0.3.0 and 0.4.0 prerelease support', async () => {
     const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
-    // Default SemVer matching needs a comparator on 0.3.0 itself to admit its RCs.
-    assert.equal(manifest.engines.dsh, '>=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-0 <0.4.0-0')
+    // Default SemVer matching needs a comparator on 0.3.0/0.4.0 itself to admit their RCs.
+    assert.equal(manifest.engines.dsh, '>=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-0 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0')
     assert.equal(manifest.dsh.compatibility.dsh, manifest.engines.dsh)
   })
   await test('failure diagnostics expose only safe operation and error metadata', async () => {
