@@ -1,5 +1,12 @@
+import { readFileSync as readNikoHistoryOptions } from 'node:fs'
 /** NikoAPI Host: credentials stay server-side; exact model routes own runtime quotes. */
 import { createNikoClient, NikoPermissionError } from './lib/niko.js'
+import { address, advertised, planLines, measureLine } from './lib/lines.js'
+import { createPortal } from './lib/portal.js'
+import { createKeyDrafts } from './lib/key-drafts.js'
+import { createInbox } from './lib/inbox.js'
+import { createHistoryReader, publicProxyFetch } from './lib/public-history.js'
+import { statePath } from './lib/state.js'
 import { normalizePricing, hasExpressionBilling } from './lib/pricing.js'
 import { normalizeGroups } from './lib/groups.js'
 import { calculatePrice, hasManualPrice, usablePrice } from './lib/price-calculator.js'
@@ -14,7 +21,7 @@ import { defineTool } from './lib/tool-definition.js'
 import { HttpError } from './lib/http.js'
 import { readFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createVideoClient, normalizeSiteOrigin, normalizeVideoRequest, saveVideo } from './lib/video-client.js'
 import { priceVideoModels, estimateVideoPrice, priceFingerprint, videoPriceNeedsRefresh } from './lib/video-models.js'
@@ -84,7 +91,8 @@ export function formatFailureDiagnostic(method, error, code) {
 }
 
 export function apply(ctx, config = {}, { now: keyNow = () => performance.now(), wait: keyWait = (ms, signal) => delay(ms, undefined, { signal }) } = {}) {
-  let origin = new URL(config.baseUrl || DEFAULT_BASE_URL).origin
+  const origin = normalizeSiteOrigin(config.baseUrl || DEFAULT_BASE_URL)
+  const target = type => state.lines[type] || origin
   let state = emptyState()
   let preview = null
   let disposed = false
@@ -102,7 +110,10 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
   const videoQuotes = new Map()
   const ready = readState().then(async value => {
     state = value
-    if (state.baseUrl) origin = state.baseUrl
+    if (state.baseUrl && state.baseUrl !== origin && !state.lines.custom.some(row => row.url === state.baseUrl)) {
+      state.lines.custom.push({ name: '旧版地址（待确认）', url: state.baseUrl, custom: true })
+    }
+    state.baseUrl = null
     const store = credentials()
     const currentPat = await store?.resolve(PAT_REF).catch(() => null)
     if (!currentPat?.value) {
@@ -269,7 +280,7 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     const freshModels = !force && hit && Date.now() - hit.at < MODELS_TTL_MS
     const freshUsage = !force && hit && Date.now() - hit.usageAt < MODELS_TTL_MS
     if (freshModels && (modelsOnly || freshUsage)) return hit
-    const client = modelsOnly ? createNikoClient({ baseUrl: origin, signal: keyRequestAbort.signal }) : niko()
+    const client = createNikoClient({ baseUrl: target('chat'), signal: keyRequestAbort.signal })
     const loadModels = () => client.listModels(credential)
     const modelsRequest = freshModels ? hit.models : loadModels()
     const loadUsage = !modelsOnly && !freshUsage
@@ -316,7 +327,7 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     throw fail('key_missing', `stored credential for Key #${id} is missing; select it again`)
   }
   const imageCatalogues = createCatalogueCache()
-  const imageClient = () => createImageClient({ baseUrl: origin })
+  const imageClient = () => createImageClient({ baseUrl: target('image') })
   /** Image Keys keep their own credential so rendering never joins the model routes. */
   const imageKeyRow = keyId => state.keyDirectory?.keys?.find(key => key.id === keyId)
     ?? state.selectedKeys.find(key => key.id === keyId)
@@ -359,7 +370,7 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     rows.push({ site: origin, keyId, models, model: model ?? '', at })
     state[section] = { ...state[section], catalogues: rows.slice(-40), catalogueKeyId: keyId, catalogueSite: origin, models, model: model ?? '', at }
   }
-  const videoClient = (site = origin) => createVideoClient({ baseUrl: site })
+  const videoClient = (site = target('video')) => createVideoClient({ baseUrl: site })
   async function requireVideoKey(keyId = state.video?.keyId, site = origin) {
     if (!Number.isSafeInteger(keyId) || keyId <= 0) throw fail('video_key_missing', 'choose a video key in NikoAPI settings first')
     const store = credentials()
@@ -504,12 +515,11 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
   }
   async function currentVideoPricing(keyId, site, { force = false } = {}) {
     const pat = await requirePat()
-    const client = createNikoClient({ baseUrl: site })
     // Quote creation can reuse the short-lived table/directory; paid submission forces both so
     // a tariff or Key-group change between estimate and confirmation invalidates the quote.
     const [pricing, directory] = await Promise.all([
-      site === origin ? pricingFor({ force }).catch(() => null) : client.pricing(pat).catch(() => null),
-      keyDirectoryFor({ force, site }),
+      pricingFor({ force }).catch(() => null),
+      keyDirectoryFor({ force, site: origin, pat }),
     ])
     if (!pricing || pricing.stale) throw fail('upstream', 'the price table is unavailable or stale; the video estimate cannot be verified')
     const key = directory.items.find(row => row.id === keyId)
@@ -529,7 +539,7 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     const quoteId = randomUUID()
     const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString()
     const params = videoQuoteParams(normalized, referenceSignature, referenceVideoSignature)
-    videoQuotes.set(quoteId, { site, keyId, model, prompt: typeof input.prompt === 'string' ? input.prompt.trim() : '', params, estimate, pricingVersion, expiresAt })
+    videoQuotes.set(quoteId, { site: target('video'), keyId, model, prompt: typeof input.prompt === 'string' ? input.prompt.trim() : '', params, estimate, pricingVersion, expiresAt })
     for (const [id, quote] of videoQuotes) if (Date.parse(quote.expiresAt) < Date.now()) videoQuotes.delete(id)
     while (videoQuotes.size > 100) videoQuotes.delete(videoQuotes.keys().next().value)
     const requiresOrderConfirmation = referenceOrder.length > 1 && !referenceOrderConfirmed
@@ -556,7 +566,7 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     const { model, normalized, referenceImages, referenceSignature, referenceVideoUrls, referenceVideoDurations, referenceVideoSecondsInput, referenceVideoSignature, referenceOrder, referenceOrderConfirmed, mediaFiles } = await videoEstimateInput(input)
     const params = videoQuoteParams(normalized, referenceSignature, referenceVideoSignature)
     if (referenceOrder.length > 1 && input.confirmed === true && !referenceOrderConfirmed) throw fail('bad_input', 'confirm the displayed image/video/audio reference order with the user before submitting')
-    if (quote.site !== origin || quote.keyId !== state.video.keyId || quote.model !== model || quote.prompt !== normalized.prompt || JSON.stringify(quote.params) !== JSON.stringify(params)) {
+    if (quote.site !== target('video') || quote.keyId !== state.video.keyId || quote.model !== model || quote.prompt !== normalized.prompt || JSON.stringify(quote.params) !== JSON.stringify(params)) {
       throw fail('bad_input', 'video estimate no longer matches the current site, Key, model or request; request a fresh estimate')
     }
     const catalogue = await videoCatalogueFor()
@@ -573,14 +583,14 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     videoQuotes.delete(input.quoteId)
     const secret = await requireVideoKey(keyId, site)
     const now = new Date().toISOString()
-    const task = { id: '', upstreamId: '', site, keyId, model, prompt: normalized.prompt, status: 'unknown', progress: null,
+    const task = { id: '', upstreamId: '', site: quote.site, keyId, model, prompt: normalized.prompt, status: 'unknown', progress: null,
       createdAt: now, submittedAt: now, completedAt: null, downloadedAt: null, updatedAt: now, expiresAt: null, localPath: '', error: 'submission outcome unknown; do not resubmit automatically',
       estimatedCost: quote.estimate, actualCost: null, nextPollAt: null, monitorAttempts: 0,
       params }
     try {
       const result = normalized.protocol === HAPPY_WAN_MODEL
-        ? await videoClient(site).submitHappyWan(secret, normalized.fields, mediaFiles)
-        : await videoClient(site).submit(secret, { ...input, model, referenceImages, referenceVideoUrls,
+        ? await videoClient(quote.site).submitHappyWan(secret, normalized.fields, mediaFiles)
+        : await videoClient(quote.site).submit(secret, { ...input, model, referenceImages, referenceVideoUrls,
           referenceVideoDurations, referenceVideoSeconds: referenceVideoSecondsInput, referenceMode: normalized.referenceMode })
       task.id = result.id; task.upstreamId = result.id; task.status = result.status; task.progress = result.progress; task.expiresAt = result.expiresAt; task.error = ''
       task.completedAt = result.status === 'completed' ? now : null
@@ -686,23 +696,31 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     }
     return describeVideo()
   }
-  async function describeSite() { return { origin, defaultOrigin: DEFAULT_BASE_URL } }
-  async function saveSite({ url }) {
-    const next = normalizeSiteOrigin(url)
-    if (next === origin) return describe()
-    origin = next
-    state.baseUrl = next
-    // Credentials and selected Keys are intentionally site-independent: changing the endpoint
-    // must keep using the user's existing credentials rather than silently isolating or deleting them.
-    state.site = null
-    state.keyDirectory = emptyState().keyDirectory
-    state.lastSyncedAt = null
-    retainedDisabledCredentials.clear()
-    state.image = { ...state.image, models: [], catalogueSite: next, at: null }
-    state.video = { ...state.video, models: [], catalogueSite: next, at: null }
-    imageCatalogues.clear(); clearPricingCache(); clearKeyDirectoryCache(); clearSiteStatusCache(); clearModelsCache(); bump()
-    await save()
-    if (state.registration.routes.length) await writeRoutes(entriesFor())
+  function lineInfo() {
+    return { official: advertised(origin, { apiInfo: state.lines.official }), custom: state.lines.custom,
+      chat: target('chat'), image: target('image'), video: target('video') }
+  }
+  async function getLines() {
+    const status = await siteStatusFor({ force: true })
+    return { ...lineInfo(), official: advertised(origin, status) }
+  }
+  async function saveLines(input) {
+    const previous = state.lines
+    const status = await siteStatusFor().catch(() => null)
+    const next = planLines(previous, input, origin, advertised(origin, status))
+    state.lines = next
+    try {
+      if (next.chat !== previous.chat && state.registration.routes.length) await writeRoutes(entriesFor())
+      for (const type of ['image', 'video']) if (next[type] !== previous[type]) {
+        state[type] = { ...state[type], models: [], catalogues: [], at: null }
+      }
+      clearModelsCache(); imageCatalogues.clear(); videoQuotes.clear(); bump()
+      await save()
+    } catch (error) {
+      state.lines = previous
+      if (state.registration.routes.length && next.chat !== previous.chat) await writeRoutes(entriesFor())
+      throw error
+    }
     return describe()
   }
   /** The Key's own /v1/models filtered by the public price table; restored from persisted per-site/key cache. */
@@ -796,7 +814,7 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
   function describeRegistration() {
     const ns = providerNamespace()
     const entries = protocolEntries()
-    const status = ns ? registrationStatus(section(ns)?.value, entries, origin) : { registered: false, routes: [], missing: [] }
+    const status = ns ? registrationStatus(section(ns)?.value, entries, target('chat')) : { registered: false, routes: [], missing: [] }
     const routes = routeEntries(entries)
     const routeByModel = new Map()
     for (const route of routes) for (const modelId of route.modelIds) {
@@ -824,7 +842,7 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     if (!before || typeof service?.mutate !== 'function') throw fail('llm_unavailable', 'pi-ai requires the settings mutate API')
     const providers = before.value?.providers ?? {}
     const owned = state.registration.routes
-    const plan = planRoutes(owned, entries, origin)
+    const plan = planRoutes(owned, entries, target('chat'))
     for (const id of Object.keys(plan.routes)) {
       if (Object.hasOwn(providers, id) && !owned.includes(id)) throw fail('route_conflict', `provider ${id} already exists and is not owned by this plugin`)
     }
@@ -839,7 +857,7 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     state.registration = { ...state.registration, routes: Object.keys(plan.routes), ns }
     await save()
     const after = section(ns)?.value
-    const status = registrationStatus(after, entries, origin)
+    const status = registrationStatus(after, entries, target('chat'))
     if ((entries.length && !status.registered) || removed.some(id => Object.hasOwn(after?.providers ?? {}, id))) {
       throw fail('registration_unverified', 'provider route readback did not match; retry after refreshing settings')
     }
@@ -873,7 +891,7 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
       connection: { managementToken: { configured: pat?.configured === true, writable: pat?.writable !== false }, keys, primaryKeyId: keys[0]?.id ?? null },
       keyDirectory: { ...state.keyDirectory, selectedKeys: state.selectedKeys },
       confirmed: state.confirmed, cost: costDescription(), lastSyncedAt: state.lastSyncedAt, modelRegistration: describeRegistration(),
-      image: await describeImage(), video: await describeVideo() }
+      lines: lineInfo(), image: await describeImage(), video: await describeVideo() }
   }
   function removeSlot(id) {
     const slot = slots.get(id)
@@ -915,7 +933,7 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     state.priceSnapshots = next
     prunePrices()
   }
-  /** Registration only. This never changes cost-meter prices, balances, or recorded bills. */
+  /** Register calculators and reconcile the balance query, never rewrite prices or bills. */
   async function syncCosts({ stale = false } = {}) {
     prunePrices()
     // Reconcile the one-provider-per-Key route even when the cost-meter service is absent.
@@ -970,13 +988,14 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
       } catch { /* the switch is advisory; price calculators keep working without it */ }
     }
     if (typeof service.updateConfig === 'function') {
-      const planned = planBalanceBinding(meterConfig, { origin, refreshMinutes: state.costBinding.refreshMinutes, ownedBalance: state.costBinding.balance, credentialVar: patRefFor(origin) })
+      const planned = planBalanceBinding(meterConfig, { origin, refreshMinutes: state.costBinding.refreshMinutes,
+        ownedBalance: state.costBinding.balance, credentialVar: patRefFor(origin), officialOrigins: state.lines.official.map(row => row.url) })
       if (planned.changed && planned.patch) {
         try {
           await service.updateConfig(planned.patch)
           meterConfig = { ...meterConfig, ...planned.patch }
           state.costBinding = { ...state.costBinding, balance: planned.balance }
-          ctx.logger?.info?.(planned.created
+          ctx.logger?.info?.(planned.deduplicated ? 'nikoapi: merged duplicate generated account balance queries' : planned.created
             ? 'nikoapi: linked the NikoAPI account balance query in cost-meter'
             : 'nikoapi: moved the owned account balance query to the current site')
         } catch { /* balance linking is optional; prices keep working without it */ }
@@ -1124,6 +1143,7 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
   }
   async function connect({ managementToken, url }) {
     const nextOrigin = url === undefined ? origin : normalizeSiteOrigin(url)
+    if (nextOrigin !== origin) throw fail('bad_input', '管理令牌仅可用于管理站点，请在 API 线路中切换调用地址')
     const supplied = typeof managementToken === 'string' ? managementToken.trim() : ''
     let token = supplied
     if (!token) {
@@ -1132,7 +1152,6 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     }
     const probe = createNikoClient({ baseUrl: nextOrigin })
     await probe.listKeys(token, { size: 1 })
-    if (nextOrigin !== origin) await saveSite({ url: nextOrigin })
     if (supplied) {
       const store = credentials()
       const current = await store.resolve(PAT_REF)
@@ -1517,9 +1536,65 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
       if (!disposed && syncRequested) scheduleCostSync()
     })
   }
+  const portal = createPortal({site:()=>origin, requirePat, fail})
+  const accountIdentity = async () => createHash('sha256').update(origin+'\n'+await requirePat()).digest('hex')
+  const root=dirname(statePath())
+  // Optional machine-local configuration, not bundled or supplied by the browser.
+  let historyOptions={}
+  try {
+    const settingsFile=new URL('./history.local.json',import.meta.url)
+    const local=JSON.parse(readNikoHistoryOptions(settingsFile,'utf8'))
+    if (local && typeof local==='object') historyOptions=local
+  } catch (err) {
+    if (err?.code!=='ENOENT') ctx.logger?.warn?.('nikoapi: local public history settings unavailable')
+  }
+  const publicHistory=createHistoryReader({root,site:origin,
+    primaryOrigin:process.env.NIKOAPI_HISTORY_ORIGIN ?? historyOptions.primaryOrigin,
+    proxyFetch:publicProxyFetch(process.env.NIKOAPI_HISTORY_PROXY ?? historyOptions.proxy)})
+  const inbox=createInbox({root,site:origin,identity:accountIdentity,
+    selection:()=>({keys:state.selectedKeys,confirmed:state.confirmed}),siteStatus:siteStatusFor,
+    privatePrices:input=>portal.personalChanges(input),history:()=>publicHistory({refresh:true})})
+  const remoteFields = input => ({...input, expiresAt:input.expiresAt>0?input.expiresAt*1000:null})
+  const keyDrafts = createKeyDrafts({
+    directory:()=>keyDirectoryFor({force:true}), pricing:pricingFor, autoGroups:autoGroupsFor,
+    selection:()=>JSON.stringify([state.selectedKeys,state.confirmed,state.image.keyId,state.video.keyId]),
+    account:accountIdentity,
+    portal:{createKey:input=>portal.createKey(remoteFields(input)),editKey:input=>portal.editKey(remoteFields(input)),deleteKey:input=>portal.deleteKey(input)},
+    invalidate:()=>{clearKeyDirectoryCache();clearPricingCache();clearModelsCache();videoQuotes.clear();bump()},
+    commit:async (keys,mutated)=>{
+      const previouslySelected=new Set(state.selectedKeys.map(k=>k.id))
+      await listKeys({force:mutated})
+      await selectKeys({keys})
+      for (const section of [state.image,state.video]) {
+        if (previouslySelected.has(section.keyId) && !keys.some(k=>k.id===section.keyId)) {
+          Object.assign(section,{keyId:null,model:'',models:[],at:null})
+        }
+      }
+      await save()
+      return describe()
+    }
+  })
   const operations = { describe, connect, disconnect, listKeys, selectKeys, setGroup, previewModels, confirmModels, registerModels, unregisterModels, saveCostBinding, refresh,
+    ...keyDrafts,
+    notificationStatus:inbox.notificationStatus,notifications:inbox.notifications,markRead:inbox.markRead,
+    savePreferences:inbox.savePreferences,
+    priceHistory:async ({refresh,cacheOnly,summaryOnly})=>{
+      const {data,error,lastSuccessAt,source,events}=await publicHistory({refresh:refresh===true,cacheOnly:cacheOnly===true})
+      if (summaryOnly===true) {
+        if (!data) return {available:false,error}
+        const models=new Set(data.groups.groups.flatMap(g=>g.models))
+        const quoted=new Set(data.prices.series.filter(s=>s.model && s.points.at(-1)?.base!=null && models.has(s.model)).map(s=>s.model))
+        return {available:true,error,generatedAt:data.metadata.generatedAt,models:models.size,quoted:quoted.size,
+          publicChanges:events.slice(-3).reverse()}
+      }
+      return {data,error,lastSuccessAt,source}
+    },
+    keyDetail: async ({id})=>{const row=await portal.keyDetail({id});return {...row,expiresAt:row.expiresAt>0?Math.floor(row.expiresAt/1000):-1}},
+    overview:()=>portal.overview(), channels:()=>portal.channels(), channelDetail:({id})=>portal.channelDetail({id}), market:()=>portal.market(),
+    modelPerformance:({model,hours})=>portal.modelPerformance({model,hours}),
     imageConfig: describeImage, imageSave: saveImageConfig, imageModels: imageCatalogueFor,
-    siteSave: saveSite, videoConfig: describeVideo, videoSave: configureVideoKey, videoModelSave: saveVideoConfig,
+    getLines, saveLines, pingLine: ({ url }) => measureLine(address(url)),
+    videoConfig: describeVideo, videoSave: configureVideoKey, videoModelSave: saveVideoConfig,
     videoModels: videoCatalogueFor, videoEstimate: estimateVideo, videoSubmit: submitVideo, videoStatus: updateVideoStatus, videoDownload: downloadVideo, videoClearCompleted: clearCompletedVideoTasks }
   function dispatch(method, params) {
     if (typeof method !== 'string' || !Object.hasOwn(operations, method)) return Promise.reject(fail('unknown_method', 'unknown NikoAPI operation'))
@@ -1566,7 +1641,7 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
     const buffers = []
     for (const image of images) {
       if (exec?.signal?.aborted) throw new Error('the image request was cancelled')
-      buffers.push(image.base64 ? decodeImage(image) : await downloadImage(image.url, { origin }))
+      buffers.push(image.base64 ? decodeImage(image) : await downloadImage(image.url, { origin: target('image') }))
     }
     const files = await saveImages(buffers, { dir: join(dir, '图片'), baseDir: exec?.cwd ?? process.cwd() })
     const price = quotedPerCall(catalogue.rows, model)
@@ -1640,6 +1715,16 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
   })
   ctx.effect(() => {
     let lastTimer = Date.now(), timerPending = false, videoPending = false
+    let alertsPending=false
+    const checkAlerts=startup=>{
+      if (disposed || alertsPending) return
+      alertsPending=true
+      void enqueue(()=>inbox.check({startup})).catch(()=>ctx.logger?.warn?.('nikoapi: notification check unavailable'))
+        .finally(()=>{alertsPending=false})
+    }
+    const launch=origin===DEFAULT_BASE_URL ? setTimeout(()=>checkAlerts(true),2000) : null
+    const alerts=setInterval(()=>checkAlerts(false),30*60_000)
+    launch?.unref?.();alerts.unref?.()
     const timer = setInterval(() => {
       if (!disposed && !videoPending) {
         videoPending = true
@@ -1650,7 +1735,7 @@ export function apply(ctx, config = {}, { now: keyNow = () => performance.now(),
       void dispatch('refresh').catch(() => enqueue(() => syncCosts({ stale: true })).catch(() => {})).finally(() => { timerPending = false })
     }, 15_000)
     timer.unref?.()
-    return () => { disposed = true; clearInterval(timer); meterEpoch++; clearCalculators(); meter = null; meterConfig = null }
+    return () => { disposed = true; clearInterval(timer); clearInterval(alerts);clearTimeout(launch);meterEpoch++; clearCalculators(); meter = null; meterConfig = null }
   }, 'nikoapi: refresh timer')
 }
 

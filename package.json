@@ -1,7 +1,7 @@
 {
   "name": "dsh-nikoapi",
-  "version": "0.1.8",
-  "description": "Connect NikoAPI (New API relay) keys and grouped models to DeepSeek Harness, with automatic cost-meter price linking.",
+  "version": "0.2.0",
+  "description": "NikoAPI console for DeepSeek Harness: sidebar entry, keys and models, channel status, prices and costs, price-change notifications, and automatic cost-meter price linking.",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -33,13 +33,16 @@
     "index.js",
     "client.js",
     "lib",
+    "ui/theme/SOURCES.md",
+    "README.en.md",
     "cordis.patch.yml",
     "locale/*.json",
     "images",
     "icon.svg"
   ],
   "scripts": {
-    "test": "node test/video-capabilities.mjs && node test/run.mjs"
+    "build": "node scripts/build.mjs",
+    "test": "node test/video-capabilities.mjs && node test/run.mjs && node --test test/*.test.mjs"
   },
   "engines": {
     "node": ">=20",
@@ -56,7 +59,11 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-settings"
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-theme"
       ]
     },
     "compatibility": {

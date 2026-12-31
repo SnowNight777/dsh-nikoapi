@@ -1,8 +1,6 @@
-# dsh-nikoapi
+# NikoAPI for DeepSeek Harness
 
-**English** · [简体中文](README.md)
-
-![npm version](https://img.shields.io/npm/v/dsh-nikoapi) ![license](https://img.shields.io/npm/l/dsh-nikoapi)
+[简体中文](README.md) · **English**　|　[Website](https://nikoapi.xyz/) · [Model catalog](https://nikoapi.xyz/pricing) · [Report an issue](https://github.com/SnowNight777/dsh-nikoapi/issues)
 
 ## Foreword
 
@@ -12,178 +10,205 @@ Questions about the API itself go to the group owner; the author only maintains 
 
 Site chat groups — click or scan to join:
 
-[Official chat group](https://qm.qq.com/q/OsKxIZL9Ck)
+[Official chat group](https://qm.qq.com/q/OsKxIZL9Ck) · [Official notice group](https://qm.qq.com/q/jArGMUFuKI)
 
-![Chat group QR code](./images/qrcode_main.jpg)
+<details>
+<summary>QQ group codes</summary>
 
-[Official notice group](https://qm.qq.com/q/jArGMUFuKI)
+[![NikoAPI chat group QR code](./images/readme/qq-main.png)](https://qm.qq.com/q/OsKxIZL9Ck) [![NikoAPI announcements QR code](./images/readme/qq-notify.png)](https://qm.qq.com/q/jArGMUFuKI)
 
-![Notice group QR code](./images/qrcode_notify.jpg)
+</details>
 
-Connect NikoAPI model Keys to DeepSeek Harness: pick Keys and models in Settings, press **Confirm**, and the models appear in DSH's model picker. With `dsh-cost-meter` installed, price calculators register automatically.
+---
 
-|                      |                                              |
-| -------------------- | -------------------------------------------- |
-| DSH version          | `>=0.2.2-rc.1 <0.3.0-0` or `>=0.3.0-0 <0.4.0-0` or `>=0.4.0-rc.1 <0.5.0-0` (includes `0.3.0-rc.2`, `0.4.0-rc.1`) |
-| Node.js              | `>= 20`                                      |
-| Runtime dependencies | none (Node built-ins and DSH Host APIs only) |
-| License              | MIT                                          |
+**v0.2.0 user guide** · Connect NikoAPI models to DeepSeek Harness (DSH), check channel health, compare group rates, and generate images or videos from a conversation. Chinese labels in the instructions match the screenshots.
 
-## Install
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./images/readme/overview-dark.png">
+  <img src="./images/readme/overview-light.png" alt="NikoAPI overview before sign-in: connect from the banner and check the balance, registered Keys, models and default endpoint below it">
+</picture>
 
-**Option 1 (recommended):** install the package `dsh-nikoapi` through DSH's plugin manager, then confirm the plugin row is enabled.
-
-**Option 2:** add the dependency to your profile's `package.json`, reinstall, and restart DSH:
-
-```json
-{ "dependencies": { "dsh-nikoapi": "^0.1.0" } }
-```
-
-Restart DSH after installing; once **NikoAPI** appears in Settings, the install worked.
-
-> A local `link:` install bypasses the `files` whitelist (everything in the directory is linked), so only an install **from npm** actually proves the packed file list is complete.
-
-> The site address defaults to `https://nikoapi.xyz`; a self-hosted relay can change `baseUrl` in the plugin config.
+[Quick start](#quick-start) · [Keys and endpoints](#keys-and-endpoints) · [Channels and prices](#channels-and-prices) · [Price history](#price-history) · [Alerts and costs](#alerts-and-costs) · [Images and video](#images-and-video) · [Troubleshooting](#troubleshooting)
 
 ## Quick start
 
-1. Register and sign in on the main site.
-2. After signing in, create an access token in the console under [Security & access](https://nikoapi.xyz/security). The recommended permission set lets the plugin use all of its features.
-3. **DSH → Settings → NikoAPI → Connection**: paste the **management token** and press **Save**.
-4. **Keys and groups** tab: press **Refresh** to load the remote Key directory. Only an explicit refresh goes to the network; otherwise the last synchronized cache is shown.
-5. Select the model Keys to add, then press **Confirm**.
-6. **Models** tab: preview the models available on the selected Keys, select them, and press **Confirm** again. The plugin reads back the credential, site address, capabilities, and exact model IDs before it creates one route per Key.
+**Just browsing?** Open 价格与费用 → 模型广场 (Prices → Model catalog). To use a model in a conversation, follow the three steps below. You do not need to run a collector or install a cost plugin.
 
-## One Key, one Provider
+### 1. Install and connect
 
-- Each Key gets exactly one route, with the stable ID `nikoapi-<Key ID>`. A Key is never split into multiple Providers.
-- Protocols are aggregated per group, in priority order: `openai-responses` → `anthropic-messages` → `google-generative-ai` → `openai-completions`.
-- Explicit GPT model IDs always use `openai-responses`, even when the site omits that declaration. This is the only model-ID protocol override.
-- Every confirmed model on a Key shares that single protocol, so **keep mixed selections within what that protocol supports**.
-- Models with the same ID are added per Key; each channel uses its own Key and group, and the current session's default model is never changed.
+In DSH, open **Plugins → Add plugin** and install the npm package [`dsh-nikoapi`](https://www.npmjs.com/package/dsh-nikoapi) (`dsh-nikoapi@0.2.0` for this release). Check that the plugin is enabled and follow the host's reload or restart instructions. Alternatively, select the extracted plugin directory containing `package.json` and keep it in place if installed as a local link. If the sidebar entry is hidden, use **Open console** or **Show in sidebar** on the plugin details page.
 
-## Token permissions
+Sign in to NikoAPI and create a **management access token** under [Security & access](https://nikoapi.xyz/security). In the DSH sidebar, open **NikoAPI → Key 与模型 → 连接账号** (Keys and models → Connect account), paste the token, and choose 验证并连接 (Verify and connect). You can also start from 连接主站 in the overview banner.
 
-Recommended token permissions:
+> The management token authorizes account operations. A model Key authorizes model requests. DSH stores both in its local credential store. Do not put a model Key in the connection dialog, and never paste either credential into a chat or issue report.
 
-![Token permissions](./images/key_permissions.png)
+**Choose scopes by task.** You do not need write access just to connect an existing Key.
 
-Without `api_key:write` the group picker is read-only; everything else still works.
+- `api_key:read` — list Keys and read their details and group information.
+- `api_key:reveal` — retrieve a selected Key when first connecting it or when its local credential is missing. The plugin saves the value in the DSH credential store.
+- `profile:read` — view the account, balance and available account groups. An unavailable balance is not a zero balance.
+- `api_key:write` — create, edit, regroup or delete Keys on the site. Editing also requires read access.
 
-## Cost link
+### 2. Choose which Keys to use locally
 
-The plugin is linked with the `dsh-cost-meter` cost plugin, providing accurate accounting of site prices and balance queries.
+Open 管理全部 Key (Manage all Keys). Search by name or group, select enabled Keys, and check the group, multiplier and expiry. Choose **确认并更新模型列表** (Confirm and update model list). If you do not have a Key, create one on the [Keys page](https://nikoapi.xyz/keys).
 
-Active automatically when `dsh-cost-meter` 1.9.78 or later is present; no checkbox needed. Without cost-meter the plugin still works, just without prices.
+![Select a Key, check its group multiplier and confirm to load its model list](./images/readme/keys.png)
 
-- Calculators are registered only for confirmed, enabled **exact** models whose routes passed verification.
-- Model refreshes and the scheduled rate refresh both update rates; the Key directory is not reloaded by them and updates only through **Refresh**.
-- The **Cost link** tab sets the rate-refresh interval (15 minutes by default) and offers **Refresh now**.
-- When cost-meter is detected and its "billion-context assisted metering" switch is on, the plugin turns it off once (at most once per start; turning it back on later is not overridden). Reason: with that switch on, cost-meter replays skip the plugin's stored CNY quotes and fall back to official USD prices, so per-turn details no longer match.
-- Beyond that, the plugin never modifies cost-meter's price configuration, balances, or recorded ledger entries.
+### 3. Register models in DSH
 
-## Image generation
+Select the models under each Key, choose 预览接入变更 (Preview changes), review additions and removals, then choose **确认接入** (Confirm). **Loading the list only shows candidates. The final confirmation registers them in DSH.**
 
-The plugin ships a native tool, `nikoapi_image`, so images can be generated straight from the conversation — no terminal, no extra script. The image Key is separate from the model Keys and lives only in DSH's local credential store.
+![Select models under one Key and preview changes in the lower right](./images/readme/models.png)
 
-### First-time setup
+Switch to the new model in the DSH model picker by Key name or model ID. Registration does not change the current session's default model. The single expand/collapse button offers Collapse all when every visible group is open, otherwise Expand all. Clearing a search restores the original fold state.
 
-1. Open **Settings → NikoAPI → Image generation**.
-2. Enter a Key under **Image Key** and click **Save**. It can be a Key already selected under Keys and groups, or any Key in the directory; only the last four characters are echoed back.
-3. Pick a model under **Default model**. The list is the intersection of that Key's `/v1/models` and the site price table — image-capable models only — cached for 15 minutes and refreshable at any time.
-4. Set an output folder under **Default folder**, for example `D:\images`. A missing folder is created; if that fails, the call reports an error instead of quietly writing somewhere else.
+## Keys and endpoints
 
-Once that is done, one sentence in the conversation is enough.
+**To stop using a Key on this machine, uncheck it and confirm.** The trash button permanently deletes it on the site after two confirmations. This affects every app using that Key and cannot be undone.
 
-### How to use
+暂存并返回 (Stage and return) edits the draft only. Cancel discards unsubmitted edits. If a batch fails partway through, some operations may already have succeeded. Use 重新读取并核对主站状态 to reload the directory before retrying any remaining change.
 
-- **Shortest** (all defaults): `Generate a cyberpunk cat and save it to D:\tmp`
-- **Different model**: `Generate a poster with seedream-4.0`
-- **Different size**: `Generate a 1536x1024 landscape`
-- **Image to image**: `Restyle the image at E:\ref.png the same way, 1536x1024`
+<details>
+<summary>How does a Key map to a provider?</summary>
 
-`model`, `size`, `dir` and `referenceImage` are all optional: without `model` the configured default is used, without `size` the site default applies, and without `dir` the default folder is used — a one-off folder only affects that call. Only `prompt` is required.
+Each Key with confirmed chat models maps to one provider, `nikoapi-<Key ID>`. Different Keys can expose the same model ID. All models on one Key share a protocol. Use separate Keys for incompatible protocols.
 
-### Parameters
+The plugin prefers common protocols in this order: `openai-responses`, `anthropic-messages`, `google-generative-ai`, `openai-completions`. Selecting a GPT chat model forces `openai-responses` for the whole route.
 
-| Parameter | Required | Meaning |
-| --- | --- | --- |
-| `prompt` | yes | What the picture should show |
-| `model` | no | Model for this call only; the default is used otherwise |
-| `size` | no | Passed through to the site unchanged — the plugin imposes no limits; defaults to `auto` |
-| `dir` | no | Output folder for this call, overriding the default; a relative path resolves against the workspace |
-| `referenceImage` | no | Path to a reference image; switches to the edit endpoint |
+</details>
 
-### Size and payload
+<details>
+<summary>How do I choose different endpoints for chat, images and video?</summary>
 
-The plugin caps neither image dimensions nor download size. What can be generated, and which aspect ratios are supported, is entirely up to the site and the model; the size value is forwarded untouched.
+Open 默认 API 线路 on the overview or **Settings → API 线路**. Test reachability, choose an endpoint for each use and select 应用线路 (Apply). The test checks a public status endpoint, not whether a particular model will work.
 
-Image URLs may point at public CDN hosts that change. Before downloading, the plugin verifies that every resolved address is public, that the URL uses HTTPS on port 443, and that no redirect is followed; it then connects to the address it verified.
+![Select endpoints separately and verify each custom destination](./images/readme/routes.png)
 
-### Price
+Use an HTTPS origin, optionally ending in `/v1`, without credentials or query parameters. **The selected destination receives the corresponding model Key, request and relevant media.** Only approve hosts you trust. The management token stays on the management site. Review migrated custom endpoints before use. Switching invalidates video estimates; in-flight tasks keep their original endpoint.
 
-- Per-call models show NikoAPI's actual CNY price, group multiplier included.
-- Metered models show "metered" instead of an invented number.
+</details>
 
-Every completed call reports the model used, the real cost of that image, and where it was written.
+## Channels and prices
 
-## Video generation
+**Select a group before comparing prices.** Under 价格与费用 → 模型广场, search by model, provider, endpoint or tag. 全部分组 (All groups) shows each model's lowest available rate, not necessarily your Key's rate. Choose your group, check 标准 / 充值 (standard or recharge pricing) and compare the same units: `/1M`, `/1K`, per call or per second.
 
-Video generation is available through conversation tools; tasks are not submitted directly from Settings. Before the first use, choose a separate video Key and default model under **Settings → NikoAPI → Video generation**. Images and videos share the default output folder and are saved in its `Images` and `Videos` subfolders.
+![Public catalog snapshot with group filter, price basis, units and model detail link](./images/readme/market.png)
 
-### How to use
+Use 分组倍率 (Group multipliers) to compare groups and 渠道状态 (Channel status) for recent availability. Neither view is an account balance or a final bill.
 
-Describe the video in the conversation. The tool first shows an estimate based on the model, resolution, duration and Key group; it submits only after you confirm the cost. Finished videos are downloaded automatically and the plugin reports elapsed time; the actual charge is shown only when the site returns it.
+<details>
+<summary>Why do channel cards show only success rates?</summary>
 
-### Reference media
+Without authorization, or if full metrics are unavailable, the plugin tries the public summary. Open an authorized channel card for the last hour's first-token latency, success rate, cache hits and per-model details where reported. Missing samples do not count as failures. Viewing this page does not send paid test requests.
 
-Whether reference images, reference videos and reference audio are supported depends on the current model's capabilities. The available media types, formats, counts, sizes and duration limits follow the model capability profile and the site's limits; unsupported media is rejected rather than silently skipped. Pass absolute paths to local files; some models also accept public HTTPS URLs for reference videos.
+![Channel detail example showing success rate, cache hits, recent time buckets and model metrics](./images/readme/channel.png)
 
-| Parameter | Purpose |
-| --- | --- |
-| `referenceImagePaths` | Reference images |
-| `referenceVideos` | Reference videos |
-| `referenceAudioPaths` | Reference audio (only on models that support it) |
-| `referenceMode` | `none`, `start_end`, `references`; models that support editing or extension also accept `edit` and `extend` |
+</details>
 
-- `none`: no reference media.
-- `start_end`: one or two images used as the first and last frames; cannot be combined with reference video or audio.
-- `references`: pass image, video and/or audio references supported by the model. Multiple files keep their input order, which must be confirmed before submission.
-- `edit` / `extend`: on models that support them, pass one source video in `referenceVideos`, with optional image or audio references the model accepts; `edit` uses `ratio: "adaptive"` and smart duration (`seconds: -1`).
+## Price history
 
-Some models expose additional options such as `ratio`, `generateAudio`, `watermark` and smart duration (`seconds: -1`); the available durations, resolutions and billing rules depend on the model.
+Choose **总览 → 价格变化 → 30 天记录** (Overview → Price changes → 30-day history) or **价格与费用 → 变化记录** (Prices → History). In 模型单价, choose the group, model and component. Switch between **24 hours, 7 days and 30 days** and select a point to inspect its calculation. 全部记录 (All records) also includes model additions and removals, group changes and description edits.
 
-### Task history
+### Why did the curve move without a price change?
 
-**Video generation** in Settings shows task status, errors, cost estimates and downloaded files. Known tasks are polled automatically and downloaded when finished; monitoring resumes after a plugin restart. Tasks with an unknown submission outcome and no upstream task ID are never retried automatically, to avoid duplicate submissions.
+In the example below, `deepseek-v4.1-flash` in `国模-海外自部署` had a base input rate of CNY 1 per million tokens and a group multiplier of 0.2. The time multiplier dropped from 2× to 1× at midday and returned to 2× in the afternoon. **Two scheduled switches changed the effective price without changing the base rate.**
 
-**Clear finished tasks** removes only completed or failed records and asks for confirmation first; active and unknown-outcome records are kept. Clearing records does not delete videos already downloaded.
+![Public observations on 31 December 2026: the input rate moved from CNY 0.40 to 0.20 and back to 0.40 per million tokens](./images/readme/time-rate-en.png)
 
-## Credentials and privacy
+This chart illustrates a historical snapshot, not a live quote. Times show when the collector first observed each change, in Beijing time (UTC+8). Each point uses its own base rate, group multiplier and time multiplier, without personal discounts. Routine time switches do not trigger price-change alerts.
 
-- The management token and model Keys live in DSH's local credential store and are written one way; the UI never echoes them.
-- Apart from the NikoAPI site itself, the plugin sends data nowhere.
+<details>
+<summary>What do gaps, missing prices and stale snapshots mean?</summary>
+
+![The hatched region indicates a collection gap, not a zero price](./images/readme/gap.png)
+
+- **Selectable model, no curve:** the group lists the model, but the snapshot has no comparable quote. The history directory is not an entitlement list for your Key.
+- **Gap or non-comparable period:** missing data is not filled with zeros. The plugin does not compare prices across a gap or unit change. The first observation does not invent 30 days of history.
+- **Stale snapshot:** check 数据采集 (collection time), not just 上次同步 (last successful sync). A snapshot older than 45 minutes is flagged, even if it was just downloaded. Use 刷新历史 (Refresh history) or 重新读取 (Retry).
+
+</details>
+
+<details>
+<summary>Where does public history come from? Can I use my own source?</summary>
+
+The visible overview and history pages check roughly every five minutes. By default the plugin reads the public GitHub [price-data branch](https://github.com/SnowNight777/dsh-nikoapi/tree/price-data) anonymously. If a preferred HTTPS source is configured, it tries that server first, falls back to GitHub on failure and retains the last verified local cache if needed. Sources can update at different times. An older snapshot cannot overwrite a newer valid cache.
+
+For a custom feed, set `NIKOAPI_HISTORY_ORIGIN` or the `primaryOrigin` property in `history.local.json` in the plugin root. Use an origin such as `https://prices.example.org`, with no trailing slash or path. The environment variable wins. Reload the plugin after changes. The server must offer a single generation of `metadata.json`, `groups.json`, `prices-30d.json` and `changes-30d.json` under `/nikoapi/`. The plugin checks timestamps and SHA-256 digests. History requests carry no management token, model Key or personal discount information. Do not enter this feed as a model endpoint.
+
+</details>
+
+## Alerts and costs
+
+**The overview shows public events. The bell shows your notifications.** The overview lists up to three recent public changes, including models added to a group. The first sync establishes a baseline without replaying old events. Background notification checks run roughly every 30 minutes, independently of history checks and calculator refreshes.
+
+Open **Settings → 价格与模型通知** to control scope, event types, badges and pop-ups. The default scope is connected groups. Enable 组内新增模型 to hear about new models, and choose 全部可见分组 to include all visible groups.
+
+![Notification settings on the left and the searchable public and personal event list on the right](./images/readme/alerts.png)
+
+### Cost integration
+
+With `dsh-cost-meter` 1.9.78 or later, open 价格与费用 → 费用联动 (Prices → Cost link) to check automatic registration. No extra switch is required. Public prices and history work without the cost plugin. **Refer to the provider's bill for actual charges.**
+
+<details>
+<summary>Why are there fewer active calculators than confirmed models?</summary>
+
+Only exact model IDs on enabled Keys with verified routes and valid rates qualify. Manual prices or other calculators take precedence. Check conflicts and pending counts, then use 手动刷新 (Refresh now) if needed. Rate refreshes default to 15 minutes and accept 1–1440 minutes; the screenshot shows a custom 30-minute interval.
+
+![Cost link example with status, refresh interval and calculator coverage](./images/readme/cost.png)
+
+The plugin tries to reuse or create a NikoAPI balance query. If billion-context assisted metering is on, it attempts to turn it off once when the cost service connects, to avoid substituting official USD prices during replay. History charts never recalculate posted bills.
+
+</details>
+
+## Images and video
+
+Under 生成设置 (Generation), **select and save an enabled Key** separately for images and video, then choose the default models. Both use the same output folder, with `图片` and `视频` subfolders respectively. Use 刷新图片模型 or 刷新视频模型 to refresh a stale model list.
+
+![Image defaults on the left and a video estimate with reference-order confirmation on the right; demonstration data](./images/readme/media.png)
+
+**Images:** generate or edit in chat. For example: `Use NikoAPI to create a 1536x1024 watercolor landscape and save it to D:\Art` Calls may incur charges. A per-call price is a quote, not a receipt. Metered or unknown pricing does not mean free.
+
+**Video:** use 生成设置 → 视频生成 or chat. Try `Estimate a five-second video of a sunset at sea. Do not submit it yet.` Check the cost and each reference's position and role before confirming. Changes to parameters, media or endpoints, or an expired quote, require a new estimate. Smart duration shows a reserve estimate.
+
+<details>
+<summary>Tool names, references and task history</summary>
+
+- `nikoapi_image` requires `prompt`. Optional: `model`, `size`, `dir`, `referenceImage`. A reference image selects editing. `dir` overrides the output folder for one call; supported sizes depend on the model.
+- `nikoapi_video_estimate` quotes without submitting. `nikoapi_video_submit` needs a matching, unexpired quote and explicit confirmation. With multiple references, confirm numbered filenames, order and roles as well.
+- `nikoapi_video_status` and `nikoapi_video_result` query or download an existing local task by ID without submitting a new generation. Known tasks are monitored and downloaded automatically; monitoring resumes after a restart.
+
+`referenceMode` accepts `none` (text), `start_end` (one or two images in first/last order) and `references`. Use `referenceImagePaths`, `referenceVideos` and `referenceAudioPaths` in that order, preserving order within each type. Supply absolute paths readable on the **DSH host**. Some non-HappyWan models also accept public HTTPS video URLs.
+
+HappyWan takes local MP4/MOV video and MP3/WAV audio. `edit` and `extend` require exactly one source video. `edit` requires `ratio: adaptive` and `seconds: -1`. Duration, resolution, audio and watermark options depend on model capabilities.
+
+**If the submission outcome is unknown, check the site before trying again.** Actual charges appear only when reported by the provider. Clearing finished tasks removes only completed or failed local records, not downloaded files, active tasks or tasks with unknown outcomes.
+
+</details>
 
 ## Troubleshooting
 
-- **Keys and groups shows "Not connected"**: the token was not saved or has expired. Use **Update credential** to re-enter it.
-- **"The plugin is updating; restart DSH and refresh the page"**: module generations differ after an upgrade. Restart DSH.
-- **"The service is temporarily unavailable"**: refresh the page or restart DSH, then retry.
-- **No prices**: `dsh-cost-meter` 1.9.78+ is missing, or the model is not confirmed or its route failed verification.
-- **No `nikoapi_image` tool in the conversation**: restart DSH completely and confirm the plugin row is enabled. The tool is registered when the plugin loads; a hot reload does not register it again.
-- **`image_key_missing`**: no image Key has been chosen under Image generation, or the chosen Key was deleted on the site; pick one in settings.
+- **Connected but cannot select a model:** check the Key's status, group and model restrictions. Refresh the list, preview and confirm. Catalog visibility does not grant access.
+- **Unauthorized or expired token:** use Settings → 主站账号 → 更新凭据 (Update credentials) and check the requested scopes. Do not include tokens in reports.
+- **`image_key_missing`:** check that the original Key is still valid, select and save an enabled Key under 生成设置 → 图片生成, then refresh image models.
+- **Old UI or missing tools after an update:** check which plugin version is enabled. If module versions are out of sync, fully restart DSH and reload the page.
 
-## Development
+## Support and development
 
-```bash
-npm test   # uses a local mock site and never reaches the network
+For plugin bugs, open a [GitHub issue](https://github.com/SnowNight777/dsh-nikoapi/issues) with DSH and plugin versions, steps, error text and a redacted screenshot. For account, quota or billing questions, contact the site team through the [groups in the foreword](#foreword).
+
+<details>
+<summary>Compatibility, build and tests</summary>
+
+Requires Node.js ≥ 20 and no third-party runtime dependencies. The package declares DSH `>=0.2.2-rc.1 <0.3.0-0`, `>=0.3.0-0 <0.4.0-0` or `>=0.4.0-rc.1 <0.5.0-0`. For development, use Node.js 24 and run these commands in the full source directory:
+
+```sh
+npm run build
+npm test
 ```
 
-## Feedback and suggestions
+Edit `ui/`, not the generated `client.js`. The runtime package does not need a build. Screenshots show crops from the v0.2.0 client with anonymous or isolated test data. Values marked DEMO are not a real account or a live quote.
 
-- Repository: <https://github.com/SnowNight777/dsh-nikoapi>
-- Issues: <https://github.com/SnowNight777/dsh-nikoapi/issues>
+</details>
 
-## License
-
-MIT © SnowNight777
+[MIT](./LICENSE) © SnowNight777 · See [asset sources and licensing](./ui/theme/SOURCES.md) for artwork, branding and third-party icons.

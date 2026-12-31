@@ -1,0 +1,36 @@
+.niko-page{flex:1 1 auto;height:100%;min-height:0;max-width:100%;width:100%;overflow:auto;overscroll-behavior:contain;isolation:isolate;container-type:inline-size;scroll-padding-top:78px}
+.niko-page #work{min-height:100%}
+.niko-page #dock{top:0;z-index:8}
+.niko-page #tools .flag{position:relative}
+.niko-page #tools .flag:after{content:'';position:absolute;width:7px;height:7px;background:var(--rose);border:2px solid var(--surface);border-radius:50%;right:2px;top:2px}
+.niko-page #page{overflow-wrap:anywhere}
+.niko-page .nk-line-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:8px 0 18px}
+.niko-page .nk-edit-line{padding:14px;background:var(--wash);display:grid;gap:10px}
+.niko-page .nk-line-grid select,.niko-page #deltaSearch{width:100%}
+.niko-page .setting,.niko-page .nk-edit-line,.niko-page .note,.niko-page .popbody{overflow-wrap:anywhere}
+.niko-page .popfoot{flex-wrap:wrap}
+.niko-page .popbody h3:not(:first-child){margin-top:18px}
+.niko-page .niko-dialog.wide{width:min(900px,calc(100vw - 28px))}
+.niko-page .niko-dialog{max-width:calc(100vw - 20px);max-height:calc(100dvh - 24px);margin:auto}
+.niko-page .niko-dialog[open]{display:flex;flex-direction:column}
+.niko-page .niko-dialog .popbody{min-height:0;overflow:auto;overscroll-behavior:contain}
+.niko-page .niko-dialog .pophead,.niko-page .niko-dialog .popfoot{flex-shrink:0}
+.niko-page .nk-root {color:var(--ink);--dsw-alias-label-primary:var(--ink);--dsw-alias-label-secondary:var(--muted);--dsw-alias-brand-primary:var(--blue);--dsw-alias-border-primary:var(--line)}
+@container (max-width:820px){
+  .niko-page #work{padding:0 16px 32px}
+  .niko-page #dock{grid-template-columns:minmax(0,1fr) auto;gap:5px}
+  .niko-page #pill{grid-column:1;max-width:100%;overflow-x:auto;justify-self:center}
+  .niko-page #pill button{padding:6px 10px}
+  .niko-page #tools{grid-column:2}
+  .niko-page .nk-line-grid{grid-template-columns:1fr}
+}
+@container (max-width:500px){
+  .niko-page #work{padding-inline:12px}
+  .niko-page #pill button{padding-inline:8px;font-size:13px}
+  .niko-page .priceNav5 .seg{max-width:100%;overflow:auto;flex-wrap:nowrap}
+  .niko-page .priceNav5 .seg button{flex-shrink:0}
+  .niko-page .popfoot>.wide{width:100%;flex-basis:100%}
+  .niko-page .niko-dialog .fields{grid-template-columns:1fr}
+  .niko-page .niko-dialog .popfoot button{font-size:13px;padding-inline:8px}
+  .niko-page .niko-dialog .popbody{padding:14px}
+}

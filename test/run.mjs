@@ -1373,23 +1373,28 @@ try {
     } finally { await host.close() }
   })
 
-  await test('site changes preserve the same credentials and selected Keys while retaining task history', async () => {
+  await test('confirmed media line changes preserve management origin, credentials, selected Keys and task history', async () => {
     const initial = { ...emptyState(), selectedKeys: [boundKey], image: { ...emptyState().image, keyId: 11, model: 'img-a' },
       video: { ...emptyState().video, keyId: 12, model: 'video-a', catalogues: [{ site: mock.origin, keyId: 12, model: 'video-a', at: '2026-12-02T00:00:00.000Z', models: [{ id: 'video-a', name: 'video-a', price: null }] }],
         tasks: [{ id: 'task-1', upstreamId: 'upstream-1', site: mock.origin, keyId: 12, model: 'video-a', prompt: 'keep history', status: 'queued', progress: 0, createdAt: '2026-12-02T00:00:00.000Z', params: { aspect: 'landscape', seconds: 8, resolution: '720p', referencesCount: 0, referenceMode: 'none' } }] } }
     const secrets = [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_IMAGE_KEY_11', MODEL_KEY], ['NIKOAPI_VIDEO_KEY_12', SECOND_MODEL_KEY], ['NIKOAPI_API_KEY_11', MODEL_KEY]]
     const host = await startMockHost(mock.origin, initial, { secrets })
     try {
-      const switched = await host.call('siteSave', { url: 'https://new-video-site.example' })
+      const video = 'https://new-video-site.example'
+      const plan = { chat: mock.origin, image: mock.origin, video, custom: [{url: video}] }
+      assert.equal((await host.call('saveLines', plan)).body.ok, false)
+      const switched = await host.call('saveLines', { ...plan, confirm: {video} })
       assert.equal(switched.body.ok, true, JSON.stringify(switched.body))
-      assert.equal(switched.body.data.site.origin, 'https://new-video-site.example')
+      assert.equal(switched.body.data.site.origin, mock.origin)
+      assert.equal(switched.body.data.lines.video, video)
       assert.deepEqual(switched.body.data.connection.keys.map(row => row.id), [11])
       assert.deepEqual([...host.secrets], secrets, 'site changes do not move, rename, or delete credentials')
       const persisted = await host.readState()
       assert.equal(persisted.selectedKeys[0].id, 11)
       assert.equal(persisted.image.keyId, 11)
       assert.equal(persisted.video.keyId, 12)
-      assert.equal(persisted.video.catalogues[0].site, mock.origin)
+      assert.equal(persisted.lines.video, video)
+      assert.equal(persisted.video.catalogues.length, 0)
       assert.equal(persisted.video.tasks[0].upstreamId, 'upstream-1')
       assert.equal(persisted.video.tasks[0].site, mock.origin)
     } finally { await host.close() }
@@ -1402,7 +1407,7 @@ try {
       image: { ...emptyState().image, keyId: 11, catalogues: [{ site: mock.origin, keyId: 11, model: '', at: null, models: [] }] } }
     const host = await startMockHost(mock.origin, initial, { secrets: [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], [legacyRef, MODEL_KEY]] })
     try {
-      const switched = await host.call('siteSave', { url: nextSite.origin })
+      const switched = await host.call('saveLines', { chat: mock.origin, video: mock.origin, image: nextSite.origin, custom: [{url: nextSite.origin}], confirm: {image: nextSite.origin} })
       assert.equal(switched.body.ok, true, JSON.stringify(switched.body))
       const catalogue = await host.call('imageModels')
       assert.equal(catalogue.body.ok, true, JSON.stringify(catalogue.body))
@@ -1412,16 +1417,17 @@ try {
     } finally { await host.close(); await nextSite.close() }
   })
 
-  await test('connecting to a new site with an empty token reuses the saved management credential', async () => {
+  await test('a custom origin never receives a saved management credential', async () => {
     const nextSite = await startMockNiko()
     const secrets = [['NIKOAPI_MANAGEMENT_TOKEN', PAT_FULL], ['NIKOAPI_API_KEY_11', MODEL_KEY], ['NIKOAPI_IMAGE_KEY_11', MODEL_KEY]]
     const host = await startMockHost(mock.origin, { ...emptyState(), selectedKeys: [boundKey] }, { secrets })
     try {
       const result = await host.call('connect', { url: nextSite.origin })
-      assert.equal(result.body.ok, true, JSON.stringify(result.body))
-      assert.equal((await host.call('describe')).body.data.site.origin, nextSite.origin)
-      assert.deepEqual([...host.secrets], secrets, 'an empty token reuses existing credentials without rewriting them')
-      assert.deepEqual(result.body.data.selectedKeys.map(key => key.id), [11])
+      assert.equal(result.body.ok, false)
+      assert.equal((await host.call('siteSave',{url:nextSite.origin})).body.ok, false)
+      assert.equal((await host.call('describe')).body.data.site.origin, mock.origin)
+      assert.deepEqual([...host.secrets], secrets)
+      assert.equal(nextSite.requests.size, 0)
     } finally { await host.close(); await nextSite.close() }
   })
 
